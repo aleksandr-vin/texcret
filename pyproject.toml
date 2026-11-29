@@ -19,5 +19,14 @@ packages = [
     'texcret.commands'
 ]
 
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
 [project.scripts]
 texcret = "texcret.cli:app"
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+pythonpath = [".", "tests/python"]

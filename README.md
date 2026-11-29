@@ -179,3 +179,19 @@ Can be *detexcreted* with reverse call:
     texcret detexcret --origin https://aleksandr.vin --password - --in-file docs.md
 
 That should render the original file.
+
+## Development
+
+Run both test suites (Python and JS check the same vectors in `tests/vectors/`, which keeps them byte-compatible):
+
+    uv run pytest
+    npm test        # Node ≥ 22, no dependencies to install
+
+`tests/vectors/v2.json` holds deterministic v2 ciphertexts built by the Python code
+(`tests/vectors/generate_v2.py`). The JS suite loads `public/texcret.js` as is, decrypts every
+vector, and re-encrypts it with the same key, IVs and salts to get the same bytes. A test fails if the
+committed file differs from what the generator produces, so only regenerate on purpose:
+
+    uv run python tests/vectors/generate_v2.py
+
+CI runs both suites on Gitea (`.gitea/workflows/ci.yml`).
