@@ -30,9 +30,14 @@ jobs:
       - name: Setup uv
         uses: astral-sh/setup-uv@v6
 
-      # fido2[pcsc] -> pyscard has no Linux wheel, so it builds from source
-      - name: System packages for pyscard
-        run: apt-get update && apt-get install -y --no-install-recommends swig libpcsclite-dev
+      # fido2[pcsc] -> pyscard has no Linux wheel, so it builds from source.
+      # Debian bookworm's swig 4.1 generates C that pyscard 2.3 can't compile;
+      # the PyPI swig wheel is current.
+      - name: Build deps for pyscard
+        run: |
+          apt-get update && apt-get install -y --no-install-recommends libpcsclite-dev
+          uv tool install swig
+          echo "$(uv tool dir --bin)" >> "$GITHUB_PATH"
 
       - name: Python tests (pytest)
         run: uv run --locked --python 3.12 pytest -v
