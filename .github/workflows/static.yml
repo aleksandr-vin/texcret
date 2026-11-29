@@ -38,7 +38,7 @@ jobs:
           sed -i -E 's/^([[:space:]]*VERSION[[:space:]]*:[[:space:]]*")([^"]*)("[[:space:]]*,[[:space:]]*)$/\1\2+'"$COMMIT"'\3/' public/texcret.js
           grep -n 'VERSION:' public/texcret.js
       - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: 'public'
       - name: Deploy to GitHub Pages
