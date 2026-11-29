@@ -1,3 +1,4 @@
+import itertools
 import typing as t
 from pathlib import Path
 import os
@@ -41,7 +42,10 @@ def process_texcret_blocks(
     text = in_path.read_text(encoding="utf-8")
 
     # Replacement: uppercase the inner block
+    counter = itertools.count(1)
+
     def repl(match: re.Match):
+        n = next(counter)
         inner = match.group(1)
 
         pt = inner.encode(encoding="utf-8")
@@ -75,7 +79,7 @@ def process_texcret_blocks(
             res = base64.b64encode(header + ct).decode(encoding="utf-8")
 
         print(
-            f"[green]✓[/green] Texcreted {inner[:20]!r} -> {res[:20]!r}  (recipients={len(recipients)})"
+            f"[green]✓[/green] Texcreted block #{n} ({len(pt)} bytes, recipients={len(recipients)})"
         )
 
         return "\n[Texcret start]: #\n\n" + res + "\n\n[Texcret end]: #\n"

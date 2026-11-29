@@ -4,12 +4,17 @@
  * Reference:
  * https://github.com/w3c/webauthn/wiki/Explainer:-WebAuthn-Large-Blob-Extension
  */
+"use strict";
 
 window.Texcret = {
   VERSION: "0.1.0",
   MAGIC2: new Uint8Array([0x59, 0x4b, 0x4c, 0x42, 0x32, 0x00]), // "YKLB2\0"
 
+  // Never log secrets, passwords or plaintext. Status messages go to log();
+  // diagnostic detail (IVs, names, credential IDs, retries) only when debug is on.
+  debug: false,
   log(...a) { console.log(a.join(" ")); },
+  dlog(...a) { if (this.debug) this.log(...a); },
   enc: new TextEncoder(),
   dec: new TextDecoder(),
   b64(ab) { return btoa(String.fromCharCode(...new Uint8Array(ab))); },
@@ -34,8 +39,9 @@ window.Texcret = {
   },
 
   cleanSecrets() {
-    if (this._secretsB64.length > 0) {
+    if (this._secretsB64.length > 0 || this._passwords.length > 0) {
       this._secretsB64 = [];
+      this._passwords = [];
       this.log("🔐 Secrets removed.");
     }
   },
@@ -57,7 +63,7 @@ window.Texcret = {
         authenticatorSelection: {
           // authenticatorAttachment: "platform",
           residentKey: "preferred",
-          userVerification: "preferred",
+          userVerification: "required",
         },
         timeout: 60000,
         attestation: "none",
@@ -67,7 +73,8 @@ window.Texcret = {
 
     const credentialIdB64 = this.b64(cred.rawId);
     // localStorage.setItem('credIdB64', credentialIdB64);
-    this.log("✅ Registered credential. ID:", credentialIdB64);
+    this.log("✅ Registered credential.");
+    this.dlog("credential ID:", credentialIdB64);
 
     if (!cred.getClientExtensionResults().largeBlob) {
       this.log("❌ Large blob not supported by the user agent.");
@@ -82,7 +89,7 @@ window.Texcret = {
         publicKey: {
           challenge: this.randBytes(32),
           // allowCredentials: [{ type: "public-key", id: this.ubuf(credentialIdB64) }],
-          userVerification: "preferred",
+          userVerification: "required",
           timeout: 60000,
           extensions: { largeBlob: { write: new Uint8Array(secret) } },
         }
@@ -106,7 +113,7 @@ window.Texcret = {
     const publicKey = {
       challenge: this.randBytes(32),
       // allowCredentials: [{ type: "public-key", id: this.ubuf(credentialIdB64) }],
-      userVerification: "preferred",
+      userVerification: "required",
       timeout: 60000,
       extensions: { largeBlob: { read: true } },
     };
@@ -130,7 +137,7 @@ window.Texcret = {
   async loadPassword(password, onOk, onError) {
     if (password.length < 8) {
       this.log("❌ Password not loaded.");
-      onError && onError("❌ Password needs to be longer than 8 chars.");
+      onError && onError("❌ Password needs to be at least 8 characters.");
       return;
     }
     this._passwords.push(password);
@@ -291,8 +298,8 @@ window.Texcret = {
       out.set(ct, header.length);
 
       this.log("🔒 Encrypted with a fresh data key and wrapped for", recipEntries.length, "recipient(s).");
-      this.log("iv (data):", this.b64(dataIv.buffer));
-      this.log("name:", name);
+      this.dlog("iv (data):", this.b64(dataIv.buffer));
+      this.dlog("name:", name);
       return out;
     } catch (e) {
       this.log("❌ Encrypt error:", e.message);
@@ -305,8 +312,8 @@ window.Texcret = {
       const { dataIv, name, recipients, bodyOffset } = this.parseHeaderV2(data);
       const ct = data.slice(bodyOffset);
 
-      this.log("name:", name);
-      this.log("recipients in header:", recipients.length);
+      this.dlog("name:", name);
+      this.dlog("recipients in header:", recipients.length);
 
       // Try to unwrap the data key using each provided secret against each recipient
       let dataKey = null;
@@ -330,7 +337,7 @@ window.Texcret = {
             this.log("✅ Unwrapped data key with one of your secrets.");
             break outer;
           } catch (_) {
-            this.log("🔁 Wrong secret for recipient; keep trying.");
+            this.dlog("🔁 Wrong secret for recipient; keep trying.");
           }
         }
       }
@@ -354,7 +361,7 @@ window.Texcret = {
               this.log("✅ Unwrapped data key with the password.");
               break outer;
             } catch (_) {
-              this.log("🔁 Wrong secret for password; keep trying.");
+              this.dlog("🔁 Wrong secret for password; keep trying.");
             }
           }
         }
@@ -368,7 +375,8 @@ window.Texcret = {
         await crypto.subtle.decrypt({ name: "AES-GCM", iv: dataIv }, dataKey, ct)
       );
 
-      this.log("🔓 Decrypted file name:", name);
+      this.log("🔓 Decrypted.");
+      this.dlog("file name:", name);
       return { buffer: ptBuf, name };
     } catch (e) {
       this.log("❌ Decrypt error:", e.message);
@@ -402,11 +410,10 @@ window.Texcret = {
       const data = new Uint8Array(self.ubuf(text));
       const res = await self.decrypt(data);
       if (res) {
-        const pt = self.dec.decode(res.buffer);
-        self.log("🔓 Decrypted plaintext:", pt);
-        return pt;
+        return self.dec.decode(res.buffer);
       } else {
-        self.log("❌ Not decrypted texcreted text:", text);
+        self.log("❌ A texcret could not be decrypted.");
+        self.dlog("texcret:", text);
         return text;
       }
     }
@@ -515,7 +522,7 @@ window.Texcret = {
     });
 
     await new Promise(resolve => setTimeout(resolve, 1000));
-    const matches = await this.findAllTexcrets(withColor = isAltPressed);
+    const matches = await this.findAllTexcrets(isAltPressed);
     const els = matches.map((v) => v.evt);
     els.forEach(async el => {
       el.addEventListener('dblclick', async () => {
@@ -531,13 +538,13 @@ window.Texcret = {
                 delete window.Texcret.decretex;
                 delete window.Texcret;
               }
-            }, options = { once: true });
-          }, options = { once: true });
+            }, { once: true });
+          }, { once: true });
           await new Promise(resolve => setTimeout(resolve, 3000));
           console.log("🧹");
           self = null;
         }
-      }, options = { once: true });
+      }, { once: true });
     });
   }
 };

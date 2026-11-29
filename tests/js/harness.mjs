@@ -16,13 +16,15 @@ export const u8ToB64 = (u8) => Buffer.from(u8).toString("base64");
 /**
  * @param {object} [opts]
  * @param {Crypto} [opts.crypto]  replacement for globalThis.crypto
+ * @param {object} [opts.globals] extra browser globals (navigator, document, location, setTimeout, ...)
  * @returns {{ Texcret: any, logs: string[] }}
  */
-export function loadTexcret({ crypto = globalThis.crypto } = {}) {
+export function loadTexcret({ crypto = globalThis.crypto, globals = {} } = {}) {
   const window = {};
   const logs = [];
   const console = { log: (...a) => logs.push(a.join(" ")), error: () => {} };
-  new Function("window", "crypto", "console", SRC)(window, crypto, console);
+  const env = { window, crypto, console, ...globals };
+  new Function(...Object.keys(env), SRC)(...Object.values(env));
   return { Texcret: window.Texcret, logs };
 }
 

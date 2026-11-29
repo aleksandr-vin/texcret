@@ -9,9 +9,8 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from texcret.utils import (
     prep_secrets,
-    derive_wrapkey_from_passkey,
-    derive_wrapkey_from_password,
     parse_header_v2,
+    unwrap_data_key,
 )
 
 
@@ -44,30 +43,7 @@ def decrypt(
         hdr = parse_header_v2(blob)
         ct = blob[hdr.body_off :]
 
-        data_key_raw: t.Optional[bytes] = None
-
-        # Try secrets
-        for sec in storage_secrets:
-            for r in hdr.recipients:
-                try:
-                    data_key_raw = derive_wrapkey_from_passkey(sec, r.salt).decrypt(
-                        r.wrap_iv, r.wrapped_key, None
-                    )
-                    raise StopIteration
-                except Exception:
-                    pass
-
-        # Try passwords
-        if data_key_raw is None:
-            for pwd in used_passwords:
-                for r in hdr.recipients:
-                    try:
-                        data_key_raw = derive_wrapkey_from_password(
-                            pwd, r.salt
-                        ).decrypt(r.wrap_iv, r.wrapped_key, None)
-                        raise StopIteration
-                    except Exception:
-                        pass
+        data_key_raw = unwrap_data_key(hdr, storage_secrets, used_passwords)
 
         if data_key_raw is None:
             typer.secho(
@@ -81,6 +57,20 @@ def decrypt(
             typer.secho(f"Data decrypt failed for {encp.name}: {e}", fg="red")
             continue
 
-        dst = (out_dir or encp.parent) / hdr.name
+        # The name comes from the (in v2, unauthenticated) header: never let it
+        # pick a directory. Keep only the final path component.
+        safe_name = Path(hdr.name.replace("\\", "/")).name
+        if safe_name in ("", ".", "..") or "\x00" in safe_name:
+            typer.secho(f"Refusing unsafe file name {hdr.name!r} in {encp.name}", fg="red")
+            continue
+        if safe_name != hdr.name:
+            typer.secho(f"Header file name {hdr.name!r} sanitised to {safe_name!r}", fg="yellow")
+        dst = (out_dir or encp.parent) / safe_name
+        if dst.is_symlink():
+            typer.secho(f"Refusing to write through symlink {dst}", fg="red")
+            continue
+        if dst.exists() and any(dst.samefile(p) for p in paths if p.exists()):
+            typer.secho(f"Refusing to overwrite input file {dst}", fg="red")
+            continue
         dst.write_bytes(pt)
         print(f"[green]✓[/green] {encp} -> {dst}")
