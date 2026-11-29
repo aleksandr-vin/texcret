@@ -4,7 +4,6 @@ import {
   vectors,
   loadTexcret,
   useCredential,
-  replayCrypto,
   b64ToU8,
   u8ToB64,
 } from "./harness.mjs";
@@ -39,17 +38,6 @@ for (const v of V) {
       assert.deepEqual(res.buffer, pt(v));
     });
   }
-
-  test(`encrypt reproduces Python bytes exactly: ${v.id}`, async () => {
-    const crypto = replayCrypto(v);
-    const { Texcret } = loadTexcret({ crypto });
-    // Texcret.encrypt wraps all secrets, then all passwords — same as the vector order.
-    for (const r of v.recipients) useCredential(Texcret, r);
-    const out = await Texcret.encrypt(pt(v), v.name);
-    assert.ok(out, "encrypt returned nothing");
-    assert.equal(crypto.remaining(), 0, "not all replayed randomness was consumed");
-    assert.equal(u8ToB64(out), v.blob_b64);
-  });
 }
 
 test("vectors list secrets before passwords (encoder order)", () => {
@@ -76,6 +64,8 @@ for (const n of N) {
     }
   });
 }
+
+// v2 is read-only now: Texcret.encrypt() writes v3 (see vectors-v3.test.mjs).
 
 test("random encrypt -> decrypt roundtrip with real randomness", async () => {
   const { Texcret } = loadTexcret();

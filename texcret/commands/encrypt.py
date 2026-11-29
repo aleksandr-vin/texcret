@@ -1,21 +1,12 @@
 import typing as t
 from pathlib import Path
-import os
 
 import typer
 from rich import print
 from rich.progress import track
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-from texcret.utils import (
-    prep_secrets,
-    derive_wrapkey_from_passkey,
-    derive_wrapkey_from_password,
-    make_header_v2,
-    Recipient,
-)
-from texcret.constants import DATA_IV_LEN, SALT_LEN, WRAP_IV_LEN
+from texcret import v3
+from texcret.utils import prep_secrets
 
 
 def encrypt(
@@ -42,33 +33,14 @@ def encrypt(
         reset_external_cache=reset_external_cache,
     )
 
+    if not storage_secrets and not used_passwords:
+        typer.secho("No secrets or passwords to encrypt for.", fg="red")
+        raise typer.Exit(11)
+
     for p in track(paths, description="Encrypting"):
-        pt = p.read_bytes()
-        data_key_raw = os.urandom(32)
-        data_iv = os.urandom(DATA_IV_LEN)
-        ct = AESGCM(data_key_raw).encrypt(data_iv, pt, None)
-
-        recipients: t.List[Recipient] = []
-
-        # secrets wraps
-        for sec in storage_secrets:
-            salt = os.urandom(SALT_LEN)
-            wrap_iv = os.urandom(WRAP_IV_LEN)
-            wrapped = derive_wrapkey_from_passkey(sec, salt).encrypt(
-                wrap_iv, data_key_raw, None
-            )
-            recipients.append(Recipient(salt, wrap_iv, wrapped))
-        # password wraps
-        for pwd in used_passwords:
-            salt = os.urandom(SALT_LEN)
-            wrap_iv = os.urandom(WRAP_IV_LEN)
-            wrapped = derive_wrapkey_from_password(pwd, salt).encrypt(
-                wrap_iv, data_key_raw, None
-            )
-            recipients.append(Recipient(salt, wrap_iv, wrapped))
-
-        header = make_header_v2(data_iv, p.name, recipients)
+        blob = v3.seal(p.read_bytes(), p.name, storage_secrets, used_passwords)
         (out_dir or p.parent).mkdir(parents=True, exist_ok=True)
         dst = (out_dir or p.parent) / (p.name + ".enc")
-        dst.write_bytes(header + ct)
-        print(f"[green]✓[/green] {p} -> {dst}  (recipients={len(recipients)})")
+        dst.write_bytes(blob)
+        n = len(storage_secrets) + len(used_passwords)
+        print(f"[green]✓[/green] {p} -> {dst}  (recipients={n})")

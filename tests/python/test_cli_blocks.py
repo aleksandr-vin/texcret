@@ -1,13 +1,19 @@
 """File-level behaviour of `texcret texcret` / `texcret detexcret` / `encrypt` / `decrypt`."""
 
 import base64
+import json
 import os
 
-from conftest import ROOT
+import pytest
+
+from conftest import ROOT, VECTORS_DIR
+from texcret import blocks, v3
 from texcret.commands.detexcret import process_texcreted_blocks
 from texcret.commands.texcret import process_texcret_blocks
-from texcret.constants import TEXCRET_BLOCK_RE, TEXCRETED_BLOCK_RE, MAGIC2
+from texcret.constants import TEXCRET_BLOCK_RE, TEXCRETED_BLOCK_RE, MAGIC3
 from texcret.utils import decrypt_with_passwords, parse_header_v2
+
+V3 = json.loads((VECTORS_DIR / "v3.json").read_text(encoding="utf-8"))
 
 DOC = """# Notes
 
@@ -27,6 +33,7 @@ Outro.
 
 
 def test_texcret_then_detexcret_roundtrip_password(tmp_path):
+    """Default (per-document): one header before the first block, then the blocks."""
     src = tmp_path / "doc.md"
     src.write_text(DOC, encoding="utf-8")
     enc, dec = tmp_path / "doc.md.texcreted", tmp_path / "doc.md.detexcreted"
@@ -35,25 +42,38 @@ def test_texcret_then_detexcret_roundtrip_password(tmp_path):
     enc_text = enc.read_text(encoding="utf-8")
     assert "Secret line" not in enc_text and "second secret" not in enc_text
     assert not TEXCRET_BLOCK_RE.search(enc_text)
-    blocks = TEXCRETED_BLOCK_RE.findall(enc_text)
-    assert len(blocks) == 2
-    for b in blocks:
-        blob = base64.decodebytes(b.strip().encode())
-        assert blob[:6] == MAGIC2
-        hdr = parse_header_v2(blob)
-        assert hdr.name == "---" and len(hdr.recipients) == 1
+    found = blocks.scan(enc_text)
+    assert [type(f.obj) for f in found] == [v3.DocHeader, v3.DocBlock, v3.DocBlock]
+    header = found[0].obj
+    assert len(header.recipients) == 1
+    assert header.block_ids == [f.obj.block_id for f in found[1:]]
+    assert {f.obj.doc_id for f in found} == {header.doc_id}
+    assert enc_text.index("Public intro.") < found[0].match.start() < enc_text.index("Middle text.")
 
     process_texcreted_blocks(enc, dec, [], ["roundtrip password"])
     assert dec.read_text(encoding="utf-8") == DOC
 
 
-def test_roundtrip_preserves_block_contents_exactly(tmp_path):
+def test_texcret_per_block_roundtrip(tmp_path):
+    src = tmp_path / "doc.md"
+    src.write_text(DOC, encoding="utf-8")
+    enc, dec = tmp_path / "enc.md", tmp_path / "dec.md"
+    process_texcret_blocks(src, enc, [], ["roundtrip password"], pretty=True, per_block=True)
+    found = blocks.scan(enc.read_text())
+    assert [type(f.obj) for f in found] == [v3.Sealed, v3.Sealed]
+    assert all(f.obj.name == "---" and len(f.obj.recipients) == 1 for f in found)
+    process_texcreted_blocks(enc, dec, [], ["roundtrip password"])
+    assert dec.read_text(encoding="utf-8") == DOC
+
+
+@pytest.mark.parametrize("per_block", [False, True])
+def test_roundtrip_preserves_block_contents_exactly(tmp_path, per_block):
     """Whatever the surrounding whitespace does, inner text survives byte-for-byte."""
     src = tmp_path / "a.md"
     src.write_text(DOC, encoding="utf-8")
     enc, dec = tmp_path / "a.enc.md", tmp_path / "a.dec.md"
     secret = os.urandom(32)
-    process_texcret_blocks(src, enc, [secret], [], pretty=False)
+    process_texcret_blocks(src, enc, [secret], [], pretty=False, per_block=per_block)
     process_texcreted_blocks(enc, dec, [secret], [])
     assert TEXCRET_BLOCK_RE.findall(dec.read_text()) == TEXCRET_BLOCK_RE.findall(DOC)
 
@@ -66,7 +86,8 @@ def test_detexcret_with_wrong_password_leaves_block(tmp_path):
     process_texcreted_blocks(enc, dec, [], ["wrong password"])
     out = dec.read_text(encoding="utf-8")
     assert "Secret line" not in out and "second secret" not in out
-    assert out.count(base64.b64encode(MAGIC2).decode()) == 2  # ciphertext kept, not lost
+    assert out.count(base64.b64encode(MAGIC3).decode()) == 3  # header and blocks kept, not lost
+    assert out == enc.read_text(encoding="utf-8")
 
 
 def test_detexcret_committed_vector_in_markdown(tmp_path, v2):
@@ -88,22 +109,27 @@ def test_readme_sample_block_is_v2():
     assert hdr.name == "---" and len(hdr.recipients) == 1
 
 
-def test_encrypt_file_format_decrypts(tmp_path, v2):
-    """`texcret encrypt` writes header+ct with the file name; decrypt_with_passwords opens it."""
+def test_v2_file_still_decrypts(tmp_path, v2):
+    """Files written by `texcret encrypt` before v3 still open."""
     v = next(v for v in v2["vectors"] if v["id"] == "file-unicode-name")
     blob = base64.b64decode(v["blob_b64"])
     assert parse_header_v2(blob).name == "отчёт 2025.bin"
     assert decrypt_with_passwords(blob, ["file password 123"]) == base64.b64decode(v["plaintext_b64"])
 
 
+def test_v3_sealed_file_decrypts_with_passwords():
+    v = next(v for v in V3["vectors"] if v["id"] == "sealed-file-unicode-name")
+    assert decrypt_with_passwords(base64.b64decode(v["blob_b64"]), ["file password 123"]) == base64.b64decode(
+        v["plaintext_b64"]
+    )
+
+
 # ---- The CLI encoders must produce the vector bytes (they don't share code with the generator) ----
 
 
 def replay_urandom(monkeypatch, v):
-    """Make os.urandom return the vector's data key, data IV, then salt/wrap IV per recipient."""
-    queue = [bytes.fromhex(v["data_key_hex"]), bytes.fromhex(v["data_iv_hex"])]
-    for r in v["recipients"]:
-        queue += [bytes.fromhex(r["salt_hex"]), bytes.fromhex(r["wrap_iv_hex"])]
+    """Make os.urandom hand out the vector's random_hex, in order."""
+    queue = [bytes.fromhex(h) for h in v["random_hex"]]
 
     def fake(n):
         nxt = queue.pop(0)
@@ -115,29 +141,47 @@ def replay_urandom(monkeypatch, v):
 
 
 def split_creds(v):
-    secrets = [base64.b64decode(r["secret_b64"]) for r in v["recipients"] if r["type"] == "secret"]
-    passwords = [r["password"] for r in v["recipients"] if r["type"] == "password"]
+    creds = v["credentials"]
+    secrets = [base64.b64decode(r["secret_b64"]) for r in creds if r["type"] == "secret"]
+    passwords = [r["password"] for r in creds if r["type"] == "password"]
     return secrets, passwords
 
 
-def test_cli_texcret_block_matches_vector_bytes(tmp_path, monkeypatch, v2):
-    v = next(v for v in v2["vectors"] if v["id"] == "text-mixed-4-recipients")
+def test_cli_texcret_document_matches_vector_bytes(tmp_path, monkeypatch):
+    v = next(v for v in V3["vectors"] if v["id"] == "doc-3-blocks")
+    src, dst = tmp_path / "in.md", tmp_path / "out.md"
+    src.write_text(
+        "# Title\n"
+        + "".join(
+            "{% texcret %}" + base64.b64decode(b["plaintext_b64"]).decode() + "{% endtexcret %}"
+            + f"\nText after block {i}.\n"
+            for i, b in enumerate(v["blocks"])
+        )
+    )
+    left = replay_urandom(monkeypatch, v)
+    process_texcret_blocks(src, dst, *split_creds(v), pretty=True)
+    assert left == []
+    assert dst.read_text() == v["markdown"]
+
+
+def test_cli_texcret_per_block_matches_vector_bytes(tmp_path, monkeypatch):
+    v = next(v for v in V3["vectors"] if v["id"] == "sealed-mixed-4-recipients")
     src, dst = tmp_path / "in.md", tmp_path / "out.md"
     src.write_text("{% texcret %}" + base64.b64decode(v["plaintext_b64"]).decode() + "{% endtexcret %}")
     left = replay_urandom(monkeypatch, v)
-    process_texcret_blocks(src, dst, *split_creds(v), pretty=True)
+    process_texcret_blocks(src, dst, *split_creds(v), pretty=True, per_block=True)
     assert left == []
     (block,) = TEXCRETED_BLOCK_RE.findall(dst.read_text())
     assert block.strip() == v["blob_b64_pretty"]
 
 
-def test_cli_encrypt_file_matches_vector_bytes(tmp_path, monkeypatch, v2):
+def test_cli_encrypt_file_matches_vector_bytes(tmp_path, monkeypatch):
     import importlib
 
     # texcret.commands re-exports a function named `encrypt` that shadows the submodule
     enc_cmd = importlib.import_module("texcret.commands.encrypt")
 
-    v = next(v for v in v2["vectors"] if v["id"] == "large-plaintext")
+    v = next(v for v in V3["vectors"] if v["id"] == "sealed-large")
     src = tmp_path / v["name"]
     src.write_bytes(base64.b64decode(v["plaintext_b64"]))
     monkeypatch.setattr(enc_cmd, "prep_secrets", lambda *a, **k: split_creds(v))

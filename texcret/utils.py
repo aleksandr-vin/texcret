@@ -26,6 +26,7 @@ from .constants import (
     SALT_LEN,
     WRAP_IV_LEN,
 )
+from . import v3
 from .pinentry import call_pinentry_getpin, clear_pinentry_external_cache, PinentryError
 
 
@@ -132,27 +133,14 @@ class ParsedHeaderV2:
 def parse_header_v2(blob: bytes) -> ParsedHeaderV2:
     if len(blob) < 6 or blob[:6] != MAGIC2:
         raise ValueError("Not a YKLB2 file (bad magic).")
-    off = 6
-    data_iv = blob[off : off + DATA_IV_LEN]
-    off += DATA_IV_LEN
-    name_len = struct.unpack(">H", blob[off : off + 2])[0]
-    off += 2
-    name = blob[off : off + name_len].decode("utf-8")
-    off += name_len
-    recip_count = struct.unpack(">H", blob[off : off + 2])[0]
-    off += 2
+    r = v3.Reader(blob, 6)  # raises v3.FormatError (a ValueError) on truncation
+    data_iv = r.take(DATA_IV_LEN)
+    name = r.take(r.u16()).decode("utf-8")  # UnicodeDecodeError is a ValueError too
     recips: t.List[Recipient] = []
-    for _ in range(recip_count):
-        salt = blob[off : off + SALT_LEN]
-        off += SALT_LEN
-        wrap_iv = blob[off : off + WRAP_IV_LEN]
-        off += WRAP_IV_LEN
-        wrap_len = struct.unpack(">H", blob[off : off + 2])[0]
-        off += 2
-        wrapped_key = blob[off : off + wrap_len]
-        off += wrap_len
-        recips.append(Recipient(salt, wrap_iv, wrapped_key))
-    return ParsedHeaderV2(data_iv, name, recips, off)
+    for _ in range(r.u16()):
+        salt, wrap_iv = r.take(SALT_LEN), r.take(WRAP_IV_LEN)
+        recips.append(Recipient(salt, wrap_iv, r.take(r.u16())))
+    return ParsedHeaderV2(data_iv, name, recips, r.off)
 
 
 # ---------- State helpers ----------
@@ -179,27 +167,42 @@ def unwrap_data_key(
     return None
 
 
-def decrypt_with_passwords(blob: bytes, pwds: list[str]) -> bytes:
-    """Decrypt with passwords"""
+def open_blob(
+    blob: bytes, secrets: t.Sequence[bytes] = (), passwords: t.Sequence[str] = ()
+) -> t.Optional[t.Tuple[str, bytes]]:
+    """(name, plaintext) of a v2 or v3 sealed blob, or None if no credential opens it.
 
+    Raises ValueError for malformed or modified data, and for v3 document
+    headers/blocks, which need their document (see texcret.commands.detexcret).
+    """
+    if v3.is_v3(blob):
+        obj = v3.parse(blob)
+        if not isinstance(obj, v3.Sealed):
+            raise v3.FormatError("a document header/block can't be opened on its own")
+        pt = v3.open_sealed(obj, secrets, passwords)
+        return None if pt is None else (obj.name, pt)
     hdr = parse_header_v2(blob)
-    ct = blob[hdr.body_off :]
-
-    data_key_raw = unwrap_data_key(hdr, passwords=pwds)
-
-    if data_key_raw is None:
-        typer.secho(
-            f"Failed to unwrap key for {hdr.name} (no matching secret).", fg="red"
-        )
-        return
-
+    key = unwrap_data_key(hdr, secrets, passwords)
+    if key is None:
+        return None
     try:
-        pt = AESGCM(data_key_raw).decrypt(hdr.data_iv, ct, None)
-    except Exception as e:
-        typer.secho(f"Data decrypt failed for {hdr.name}: {e}", fg="red")
-        return
+        return hdr.name, AESGCM(key).decrypt(hdr.data_iv, blob[hdr.body_off :], None)
+    except InvalidTag as e:
+        raise ValueError("v2 texcret was modified (authentication failed)") from e
 
-    print(f"[green]✓[/green] Decrypted with password: {hdr.name!r}")
+
+def decrypt_with_passwords(blob: bytes, pwds: list[str]) -> bytes:
+    """Decrypt a v2 or v3 sealed blob with passwords."""
+    try:
+        res = open_blob(blob, passwords=pwds)
+    except ValueError as e:
+        typer.secho(f"Decrypt failed: {e}", fg="red")
+        return
+    if res is None:
+        typer.secho("Failed to unwrap key (no matching password).", fg="red")
+        return
+    name, pt = res
+    print(f"[green]✓[/green] Decrypted with password: {name!r}")
     return pt
 
 

@@ -162,6 +162,20 @@ Then you run:
 
 It will replace markup blocks with *texcret* blocks, see next section on how to *detexcret* them back.
 
+By default all blocks of a file share one *document header*: a *texcret* block placed before the
+first block that holds the recipients once, plus a signed list of the file's blocks. That keeps each
+block small, and a reader notices blocks that were swapped in from another file, restored from an
+older version, or deleted. Running `texcret texcret` again on a file that already has a header adds
+the new blocks to it (the loaded secrets/passwords must open it).
+
+Use `--per-block` to make every block self-contained (its own recipients, can be copied to another
+file on its own):
+
+    texcret texcret --per-block --origin https://aleksandr.vin --password - --in-file docs.md
+
+The byte format is described in [FORMAT.md](FORMAT.md). Files and blocks written before v3 (`WUtMQjIA…`)
+still decrypt; everything new is written as v3 (`VFhDMwAA…`).
+
 ### *Detexcret* blocks like
 
 *Texcret* blocks like:
@@ -187,11 +201,12 @@ Run both test suites (Python and JS check the same vectors in `tests/vectors/`, 
     uv run pytest
     npm test        # Node ≥ 22, no dependencies to install
 
-`tests/vectors/v2.json` holds deterministic v2 ciphertexts built by the Python code
-(`tests/vectors/generate_v2.py`). The JS suite loads `public/texcret.js` as is, decrypts every
-vector, and re-encrypts it with the same key, IVs and salts to get the same bytes. A test fails if the
-committed file differs from what the generator produces, so only regenerate on purpose:
+`tests/vectors/v3.json` and `tests/vectors/v2.json` hold deterministic ciphertexts built by the
+Python code (`tests/vectors/generate_v3.py`, `generate_v2.py`). The JS suite loads `public/texcret.js`
+as is, decrypts every vector, and re-encrypts the v3 sealed ones with the same randomness to get the
+same bytes (v2 is read-only now). A test fails if a committed file differs from what its generator
+produces, so only regenerate on purpose:
 
-    uv run python tests/vectors/generate_v2.py
+    uv run python tests/vectors/generate_v3.py
 
 CI runs both suites on Gitea (`.gitea/workflows/ci.yml`).

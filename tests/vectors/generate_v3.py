@@ -1,0 +1,295 @@
+"""Generate deterministic format v3 test vectors (see FORMAT.md).
+
+Run from the repo root:
+
+    uv run python tests/vectors/generate_v3.py
+
+Writes tests/vectors/v3.json. texcret.v3 is the reference encoder. Every call
+gets a `rand` that hands out fixed bytes, and each vector lists them in the
+order they were drawn (`random_hex`), so the Python and JS suites can replay
+them and compare output byte-for-byte.
+
+tests/python/test_vectors_v3.py fails if the committed file drifts from what
+this script produces, so regenerate it only on purpose.
+"""
+
+import base64
+import hashlib
+import json
+import struct
+import sys
+from pathlib import Path
+
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root, for `texcret`
+
+from texcret import v3  # noqa: E402
+from texcret.blocks import to_markdown  # noqa: E402
+
+OUT = Path(__file__).with_name("v3.json")
+
+
+def fixed(label: str, n: int) -> bytes:
+    """Deterministic pseudo-random bytes for a label (not secret, test-only)."""
+    out, i = b"", 0
+    while len(out) < n:
+        out += hashlib.sha256(f"texcret-test-v3/{label}/{i}".encode()).digest()
+        i += 1
+    return out[:n]
+
+
+class Rand:
+    """A `rand` for texcret.v3 that records what it hands out."""
+
+    def __init__(self, label: str):
+        self.label, self.drawn = label, []
+
+    def __call__(self, n: int) -> bytes:
+        b = fixed(f"{self.label}/rand/{len(self.drawn)}", n)
+        self.drawn.append(b)
+        return b
+
+    def hex(self) -> list:
+        return [b.hex() for b in self.drawn]
+
+
+def b64(b: bytes) -> str:
+    return base64.b64encode(b).decode()
+
+
+def creds(vid: str, spec: list) -> tuple[list, list, list]:
+    """spec: "S" (largeBlob secret) or a password string. Secrets first, like the encoders."""
+    secrets = [fixed(f"{vid}/secret/{i}", 32) for i, c in enumerate(spec) if c == "S"]
+    passwords = [c for c in spec if c != "S"]
+    listed = [{"type": "secret", "secret_b64": b64(s)} for s in secrets]
+    listed += [{"type": "password", "password": p} for p in passwords]
+    return secrets, passwords, listed
+
+
+def sealed(vid: str, name: str, pt: bytes, spec: list) -> dict:
+    secrets, passwords, listed = creds(vid, spec)
+    rand = Rand(vid)
+    blob = v3.seal(pt, name, secrets, passwords, rand)
+    return {
+        "id": vid,
+        "kind": "sealed",
+        "name": name,
+        "plaintext_b64": b64(pt),
+        "credentials": listed,
+        "random_hex": rand.hex(),
+        "blob_b64": b64(blob),
+        "blob_b64_pretty": base64.encodebytes(blob).decode().strip(),
+    }
+
+
+def document(vid: str, pts: list, spec: list) -> dict:
+    secrets, passwords, listed = creds(vid, spec)
+    rand = Rand(vid)
+    doc = v3.Doc.new(secrets, passwords, rand)
+    blocks = [doc.seal_block(pt, rand) for pt in pts]
+    header = doc.header([bid for bid, _ in blocks])
+    markdown = "# Title\n" + to_markdown(header)
+    for i, (_, blob) in enumerate(blocks):
+        markdown += to_markdown(blob) + f"\nText after block {i}.\n"
+    return {
+        "id": vid,
+        "kind": "document",
+        "credentials": listed,
+        "random_hex": rand.hex(),
+        "doc_id_hex": doc.doc_id.hex(),
+        "header_b64": b64(header),
+        "blocks": [
+            {"block_id_hex": bid.hex(), "plaintext_b64": b64(pt), "blob_b64": b64(blob)}
+            for (bid, blob), pt in zip(blocks, pts)
+        ],
+        "markdown": markdown,
+    }
+
+
+def flip(blob_b64: str, offset: int) -> str:
+    b = bytearray(base64.b64decode(blob_b64))
+    b[offset] ^= 0x01
+    return b64(bytes(b))
+
+
+def set_byte(blob_b64: str, offset: int, value: int) -> str:
+    b = bytearray(base64.b64decode(blob_b64))
+    b[offset] = value
+    return b64(bytes(b))
+
+
+def sealed_with_unknown_recipient(vid: str, future: bytes) -> dict:
+    """A sealed blob whose first recipient (`future`) no reader understands (must be skipped)."""
+    pw = "future-proof password"
+    rand = Rand(vid)
+    key, data_iv = rand(32), rand(12)
+    pfx = v3.prefix(v3.KIND_SEALED)
+    salt, wrap_iv = rand(16), rand(12)
+    wrapped = AESGCM(v3.pbkdf2(pw, salt, v3.PBKDF2_ITERATIONS)).encrypt(
+        wrap_iv, key, pfx + data_iv + struct.pack(">HB", 1, v3.R_PASSWORD)
+    )
+    body = bytes([v3.KDF_PBKDF2]) + struct.pack(">I", v3.PBKDF2_ITERATIONS) + salt + wrap_iv + wrapped
+    known = bytes([v3.R_PASSWORD]) + struct.pack(">H", len(body)) + body
+    header = pfx + data_iv + struct.pack(">H", 3) + b"---" + struct.pack(">H", 2) + future + known
+    pt = b"Readers skip recipients they don't understand."
+    return {
+        "id": vid,
+        "kind": "sealed",
+        "name": "---",
+        "plaintext_b64": b64(pt),
+        "credentials": [{"type": "password", "password": pw}],
+        "random_hex": rand.hex(),
+        "blob_b64": b64(header + AESGCM(key).encrypt(data_iv, pt, header)),
+        "encoder": "hand-built (not reproducible by seal())",
+    }
+
+
+def main() -> None:
+    S = "S"
+    vectors = [
+        sealed("sealed-password", "---", b"This text must be secured\n", ["correct horse battery"]),
+        sealed("sealed-secret", "---", b"Hello from a largeBlob secret", [S]),
+        sealed(
+            "sealed-mixed-4-recipients",
+            "---",
+            "Multi-line 🔐\nсекрет\n  indented\n".encode(),
+            [S, S, "first password!", "second-password-π"],
+        ),
+        sealed("sealed-file-unicode-name", "отчёт 2025.bin", fixed("file/pt", 300), ["file password 123"]),
+        sealed("sealed-empty", "---", b"", [S]),
+        sealed("sealed-large", "big.txt", fixed("large/pt", 5000), [S, "large file pass"]),
+        sealed_with_unknown_recipient(
+            "sealed-unknown-recipient-type", bytes([0x7F]) + struct.pack(">H", 5) + b"later"
+        ),
+        sealed_with_unknown_recipient(  # a password recipient with a KDF from the future (#4)
+            "sealed-unknown-kdf", bytes([v3.R_PASSWORD]) + struct.pack(">H", 6) + bytes([0x02]) + b"argon"
+        ),
+        document(
+            "doc-3-blocks",
+            ["First secret 🔐\n".encode(), b"second", "трети\nmulti\nline\n".encode()],
+            [S, "document password"],
+        ),
+        document("doc-other", [b"from another document"], ["document password"]),
+    ]
+    by_id = {v["id"]: v for v in vectors}
+
+    mixed = by_id["sealed-mixed-4-recipients"]
+    secret_v = by_id["sealed-secret"]
+    doc, other = by_id["doc-3-blocks"], by_id["doc-other"]
+    doc_pw = {"type": "password", "password": "document password"}
+
+    # sealed-mixed-4-recipients header: prefix9 iv12 nameLen2 "---"3 count2, then records
+    rec0 = 9 + 12 + 2 + 3 + 2
+    rec_len = 3 + 16 + 12 + 48  # largeBlob record
+    mb = base64.b64decode(mixed["blob_b64"])
+    swapped = mb[:rec0] + mb[rec0 + rec_len : rec0 + 2 * rec_len] + mb[rec0 : rec0 + rec_len] + mb[rec0 + 2 * rec_len :]
+    pw_rec = rec0 + 2 * rec_len  # first password record: type1 len2 kdf1 iterations4
+    iterations_off = pw_rec + 4
+
+    # A block encrypted with doc-3-blocks' key but never listed in its header
+    # (e.g. a stale copy): rebuild the doc from its replayed randomness.
+    replay = [bytes.fromhex(h) for h in doc["random_hex"]]
+    seq = iter(replay + [fixed("unlisted/block_id", 16), fixed("unlisted/iv", 12)])
+    secrets = [base64.b64decode(c["secret_b64"]) for c in doc["credentials"] if c["type"] == "secret"]
+    d = v3.Doc.new(secrets, ["document password"], lambda n: next(seq))
+    for b in doc["blocks"]:
+        d.seal_block(base64.b64decode(b["plaintext_b64"]), lambda n: next(seq))
+    _, unlisted = d.seal_block(b"unlisted block", lambda n: next(seq))
+
+    hdr = base64.b64decode(doc["header_b64"])
+    pw_v = by_id["sealed-password"]
+    pwb = base64.b64decode(pw_v["blob_b64"])
+    pw_name_off = 9 + 12 + 2
+    pw_iter_off = 9 + 12 + 2 + 3 + 2 + 4  # count2, then type1 len2 kdf1
+    # doc-3-blocks header: prefix9 docId16 count2, then [largeBlob record, password record]
+    h_rec0, h_len0 = 9 + 16 + 2, 3 + 16 + 12 + 48
+    h_swapped = (hdr[:h_rec0] + hdr[h_rec0 + h_len0 : h_rec0 + h_len0 + 3 + 81]
+                 + hdr[h_rec0 : h_rec0 + h_len0] + hdr[h_rec0 + h_len0 + 3 + 81 :])
+    sp = v3.prefix(v3.KIND_SEALED) + fixed("hand/iv", 12) + struct.pack(">H", 3) + b"---"
+    heavy = b"".join(
+        bytes([v3.R_PASSWORD]) + struct.pack(">HBI", 81, v3.KDF_PBKDF2, 7_000_000) + fixed(f"heavy/{i}", 76)
+        for i in range(3)
+    )
+    negatives = [
+        {"id": "wrong-password", "blob_b64": by_id["sealed-password"]["blob_b64"],
+         "use": [{"type": "password", "password": "wrong horse battery"}], "expect": "no-key"},
+        {"id": "wrong-secret", "blob_b64": secret_v["blob_b64"],
+         "use": [{"type": "secret", "secret_b64": b64(fixed("unrelated", 32))}], "expect": "no-key"},
+        {"id": "sealed-ciphertext-bit-flip", "blob_b64": flip(secret_v["blob_b64"], -1),
+         "use": secret_v["credentials"], "expect": "error"},
+        {"id": "sealed-name-bit-flip", "blob_b64": flip(mixed["blob_b64"], 9 + 12 + 2),
+         "use": mixed["credentials"][2:3], "expect": "error"},
+        {"id": "sealed-recipients-swapped", "blob_b64": b64(swapped),
+         "use": mixed["credentials"][0:1], "expect": "no-key"},
+        {"id": "sealed-recipient-retyped", "blob_b64": set_byte(mixed["blob_b64"], rec0, 0x01),
+         "use": mixed["credentials"][1:2], "expect": "error"},
+        {"id": "sealed-iterations-too-high", "blob_b64": b64(
+            mb[:iterations_off] + struct.pack(">I", v3.PBKDF2_MAX_ITERATIONS + 1) + mb[iterations_off + 4 :]),
+         "use": mixed["credentials"][2:3], "expect": "error"},
+        {"id": "unknown-version", "blob_b64": set_byte(secret_v["blob_b64"], 6, 4),
+         "use": secret_v["credentials"], "expect": "error"},
+        {"id": "unknown-kind", "blob_b64": set_byte(secret_v["blob_b64"], 7, 9),
+         "use": secret_v["credentials"], "expect": "error"},
+        {"id": "nonzero-flags", "blob_b64": set_byte(secret_v["blob_b64"], 8, 1),
+         "use": secret_v["credentials"], "expect": "error"},
+        {"id": "truncated", "blob_b64": b64(base64.b64decode(secret_v["blob_b64"])[:40]),
+         "use": secret_v["credentials"], "expect": "error"},
+        {"id": "doc-header-tag-flip", "header_b64": flip(doc["header_b64"], -1),
+         "blob_b64": doc["blocks"][0]["blob_b64"], "use": [doc_pw], "expect": "error"},
+        {"id": "doc-header-manifest-flip", "header_b64": flip(doc["header_b64"], len(hdr) - 32 - 1),
+         "blob_b64": doc["blocks"][0]["blob_b64"], "use": [doc_pw], "expect": "error"},
+        {"id": "doc-block-bit-flip", "header_b64": doc["header_b64"],
+         "blob_b64": flip(doc["blocks"][1]["blob_b64"], -1), "use": [doc_pw], "expect": "error"},
+        {"id": "doc-block-from-other-document", "header_b64": doc["header_b64"],
+         "blob_b64": other["blocks"][0]["blob_b64"], "use": [doc_pw], "expect": "no-header"},
+        {"id": "doc-block-doc-id-rewritten", "header_b64": doc["header_b64"],
+         "blob_b64": b64(base64.b64decode(other["blocks"][0]["blob_b64"])[:9] + bytes.fromhex(doc["doc_id_hex"])
+                         + base64.b64decode(other["blocks"][0]["blob_b64"])[25:]),
+         "use": [doc_pw], "expect": "error"},
+        {"id": "doc-block-not-in-manifest", "header_b64": doc["header_b64"],
+         "blob_b64": b64(unlisted), "use": [doc_pw], "expect": "error"},
+        {"id": "sealed-iterations-zero", "blob_b64": b64(
+            pwb[:pw_iter_off] + struct.pack(">I", 0) + pwb[pw_iter_off + 4 :]),
+         "use": pw_v["credentials"], "expect": "error"},
+        {"id": "sealed-name-not-utf8", "blob_b64": set_byte(pw_v["blob_b64"], pw_name_off, 0xFF),
+         "use": pw_v["credentials"], "expect": "error"},
+        {"id": "sealed-bad-record-length", "blob_b64": set_byte(pw_v["blob_b64"], 9 + 12 + 2 + 3 + 2 + 2, 84),
+         "use": pw_v["credentials"], "expect": "error"},
+        {"id": "sealed-zero-recipients", "blob_b64": b64(sp + struct.pack(">H", 0) + fixed("hand/ct", 32)),
+         "use": pw_v["credentials"], "expect": "no-key"},
+        {"id": "sealed-too-many-recipients", "blob_b64": b64(sp + struct.pack(">H", v3.MAX_RECIPIENTS + 1)
+                                                             + fixed("hand/ct", 32)),
+         "use": pw_v["credentials"], "expect": "error"},
+        {"id": "sealed-too-much-pbkdf2-work", "blob_b64": b64(sp + struct.pack(">H", 3) + heavy + fixed("hand/ct", 32)),
+         "use": pw_v["credentials"], "expect": "error"},
+        {"id": "doc-header-trailing-byte", "header_b64": b64(hdr + b"\x00"),
+         "blob_b64": doc["blocks"][0]["blob_b64"], "use": [doc_pw], "expect": "error"},
+        {"id": "doc-header-recipients-swapped", "header_b64": b64(h_swapped),
+         "blob_b64": doc["blocks"][0]["blob_b64"], "use": doc["credentials"], "expect": "no-key"},
+        {"id": "doc-header-wrong-password", "header_b64": doc["header_b64"],
+         "blob_b64": doc["blocks"][0]["blob_b64"],
+         "use": [{"type": "password", "password": "not the document password"}], "expect": "no-key"},
+    ]
+
+    out = {
+        "format": "TXC3",
+        "description": "Deterministic v3 vectors; see FORMAT.md and tests/vectors/generate_v3.py",
+        "expect": {
+            "no-key": "no credential opens it (decrypt returns nothing)",
+            "error": "rejected as malformed or modified",
+            "no-header": "a document block whose header is not loaded",
+        },
+        "vectors": vectors,
+        "negative": negatives,
+    }
+    text = json.dumps(out, indent=2, ensure_ascii=False) + "\n"
+    if "--stdout" in sys.argv:
+        sys.stdout.write(text)
+    else:
+        OUT.write_text(text, encoding="utf-8")
+        print(f"wrote {OUT} ({len(vectors)} vectors, {len(negatives)} negative cases)")
+
+
+if __name__ == "__main__":
+    main()

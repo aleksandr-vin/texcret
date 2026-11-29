@@ -140,7 +140,7 @@ def test_detexcret_wrong_password_keeps_block_for_retry(tmp_path):
     process_texcret_blocks(src, enc, [], ["right password"], pretty=True)
     process_texcreted_blocks(enc, out1, [], ["wrong password"])
     assert out1.read_text() == enc.read_text()  # untouched, markers included
-    assert len(TEXCRETED_BLOCK_RE.findall(out1.read_text())) == 1
+    assert len(TEXCRETED_BLOCK_RE.findall(out1.read_text())) == 2  # document header + block
     process_texcreted_blocks(out1, out2, [], ["right password"])
     assert SECRET_TEXT in out2.read_text()
 
