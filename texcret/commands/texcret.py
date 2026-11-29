@@ -1,25 +1,15 @@
 import itertools
 import typing as t
 from pathlib import Path
-import os
 import re
-import base64
 
 import typer
 from rich import print
 from rich.progress import track
 
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
-from texcret.utils import (
-    prep_secrets,
-    derive_wrapkey_from_passkey,
-    derive_wrapkey_from_password,
-    make_header_v2,
-    Recipient,
-    has_blocks,
-)
-from texcret.constants import DATA_IV_LEN, SALT_LEN, WRAP_IV_LEN, TEXCRET_BLOCK_RE
+from texcret import blocks, v3
+from texcret.utils import prep_secrets, has_blocks
+from texcret.constants import TEXCRET_BLOCK_RE
 
 
 def process_texcret_blocks(
@@ -28,6 +18,7 @@ def process_texcret_blocks(
     storage_secrets,
     used_passwords,
     pretty: bool,
+    per_block: bool = False,
 ):
     """Encrypt the content inside
 
@@ -36,57 +27,86 @@ def process_texcret_blocks(
     {% endtexcret %}
 
     blocks.
+
+    By default the blocks share one document header (per-document, see FORMAT.md):
+    an existing header in the file is reused (it must open with the loaded
+    secrets/passwords), otherwise a new one is placed before the first block.
+    With per_block, every block is a self-contained sealed blob.
     """
 
-    # Read the file
     text = in_path.read_text(encoding="utf-8")
-
-    # Replacement: uppercase the inner block
     counter = itertools.count(1)
+    n_recips = len(storage_secrets) + len(used_passwords)
+
+    doc: t.Optional[v3.Doc] = None
+    old_header: t.Optional[blocks.Found] = None
+    if not per_block:
+        headers = [f for f in blocks.scan(text) if f.is_header]
+        distinct = {f.blob for f in headers}
+        if len(distinct) > 1:
+            raise ValueError(f"{in_path} has {len(distinct)} different document headers; use --per-block")
+        if headers:
+            old_header = headers[0]
+            doc = v3.unlock_doc(old_header.obj, storage_secrets, used_passwords)
+            if doc is None:
+                raise ValueError(
+                    f"{in_path} has a document header none of the loaded secrets/passwords opens; "
+                    "detexcret it first or use --per-block"
+                )
+            supported = sum(r.supported for r in old_header.obj.recipients)
+            if supported != n_recips:
+                typer.secho(
+                    f"Warning: new blocks keep the document's {supported} existing recipient(s), "
+                    f"not the {n_recips} loaded now. To change who can read {in_path}, "
+                    "detexcret it and texcret it again.",
+                    fg="yellow",
+                )
+        else:
+            doc = v3.Doc.new(storage_secrets, used_passwords)
+    new_ids = set()
 
     def repl(match: re.Match):
         n = next(counter)
-        inner = match.group(1)
-
-        pt = inner.encode(encoding="utf-8")
-        data_key_raw = os.urandom(32)
-        data_iv = os.urandom(DATA_IV_LEN)
-        ct = AESGCM(data_key_raw).encrypt(data_iv, pt, None)
-
-        recipients: t.List[Recipient] = []
-
-        # secrets wraps
-        for sec in storage_secrets:
-            salt = os.urandom(SALT_LEN)
-            wrap_iv = os.urandom(WRAP_IV_LEN)
-            wrapped = derive_wrapkey_from_passkey(sec, salt).encrypt(
-                wrap_iv, data_key_raw, None
-            )
-            recipients.append(Recipient(salt, wrap_iv, wrapped))
-        # password wraps
-        for pwd in used_passwords:
-            salt = os.urandom(SALT_LEN)
-            wrap_iv = os.urandom(WRAP_IV_LEN)
-            wrapped = derive_wrapkey_from_password(pwd, salt).encrypt(
-                wrap_iv, data_key_raw, None
-            )
-            recipients.append(Recipient(salt, wrap_iv, wrapped))
-
-        header = make_header_v2(data_iv, "---", recipients)
-        if pretty:
-            res = base64.encodebytes(header + ct).decode(encoding="utf-8").strip()
+        pt = match.group(1).encode(encoding="utf-8")
+        if doc is None:
+            blob = v3.seal(pt, "---", storage_secrets, used_passwords)
+            print(f"[green]✓[/green] Texcreted block #{n} ({len(pt)} bytes, recipients={n_recips})")
         else:
-            res = base64.b64encode(header + ct).decode(encoding="utf-8")
-
-        print(
-            f"[green]✓[/green] Texcreted block #{n} ({len(pt)} bytes, recipients={len(recipients)})"
-        )
-
-        return "\n[Texcret start]: #\n\n" + res + "\n\n[Texcret end]: #\n"
+            block_id, blob = doc.seal_block(pt)
+            new_ids.add(block_id)
+            print(f"[green]✓[/green] Texcreted block #{n} ({len(pt)} bytes)")
+        return blocks.to_markdown(blob, pretty)
 
     new_text = TEXCRET_BLOCK_RE.sub(repl, text)
 
-    # Write the result
+    if doc is not None and new_ids:
+        # Manifest: this document's blocks in file order. Old blocks count only if the
+        # header already listed them, so stale or copied blocks never become valid.
+        mine = [f for f in blocks.scan(new_text) if f.is_doc_block and f.obj.doc_id == doc.doc_id]
+        manifest = []
+        for f in mine:
+            if f.obj.block_id in new_ids or f.obj.block_id in doc.block_ids:
+                manifest.append(f.obj.block_id)
+            else:
+                typer.secho(
+                    "Warning: a block claims this document but isn't in its header; "
+                    "it stays undecryptable",
+                    fg="yellow",
+                )
+        header_md = blocks.to_markdown(doc.header(manifest), pretty)
+        if old_header is not None:
+            # replace every (identical) copy of the old header
+            for f in reversed([f for f in blocks.scan(new_text) if f.is_header]):
+                m = f.match
+                new_text = new_text[: m.start()] + header_md + new_text[m.end() :]
+            print(f"[green]✓[/green] Updated the document header ({len(manifest)} blocks)")
+        else:
+            at = mine[0].match.start()
+            new_text = new_text[:at] + header_md + new_text[at:]
+            print(
+                f"[green]✓[/green] Added a document header ({len(manifest)} blocks, recipients={n_recips})"
+            )
+
     out_path.write_text(new_text, encoding="utf-8")
 
 
@@ -105,6 +125,11 @@ def texcret(
         False, help="Reset external password cache (if pinentry is available)"
     ),
     pretty: bool = typer.Option(True, help="Produce a pretty-looking base64"),
+    per_block: bool = typer.Option(
+        False,
+        "--per-block/--per-document",
+        help="Make every block self-contained instead of sharing one document header",
+    ),
 ):
     """Texcretize files."""
 
@@ -136,7 +161,13 @@ def texcret(
         else:
             (out_dir or p.parent).mkdir(parents=True, exist_ok=True)
             dst = (out_dir or p.parent) / (p.name + ".texcreted")
-        process_texcret_blocks(p, dst, storage_secrets, used_passwords, pretty=pretty)
+        try:
+            process_texcret_blocks(
+                p, dst, storage_secrets, used_passwords, pretty=pretty, per_block=per_block
+            )
+        except ValueError as e:
+            typer.secho(f"Skipped {p}: {e}", fg="red")
+            continue
         if p == dst:
             print(f"Processed {p}")
         else:

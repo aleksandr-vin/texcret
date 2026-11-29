@@ -8,7 +8,8 @@ STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)  # mode applies only wh
 STATE_FILE = STATE_DIR / "secrets.json"
 
 # ===== Formats & constants =====
-MAGIC2 = b"YKLB2\x00"  # 6 bytes
+MAGIC2 = b"YKLB2\x00"  # 6 bytes, legacy (read-only)
+MAGIC3 = b"TXC3\x00\x00"  # 6 bytes, see FORMAT.md
 DATA_IV_LEN = 12  # AES-GCM IV for data
 WRAP_IV_LEN = 12  # AES-GCM IV for wrapping
 SALT_LEN = 16  # salt for HKDF/PBKDF2

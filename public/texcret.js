@@ -7,8 +7,9 @@
 "use strict";
 
 window.Texcret = {
-  VERSION: "0.1.0",
-  MAGIC2: new Uint8Array([0x59, 0x4b, 0x4c, 0x42, 0x32, 0x00]), // "YKLB2\0"
+  VERSION: "0.2.0",
+  MAGIC2: new Uint8Array([0x59, 0x4b, 0x4c, 0x42, 0x32, 0x00]), // "YKLB2\0", legacy (read-only)
+  MAGIC3: new Uint8Array([0x54, 0x58, 0x43, 0x33, 0x00, 0x00]), // "TXC3\0\0", see FORMAT.md
 
   // Never log secrets, passwords or plaintext. Status messages go to log();
   // diagnostic detail (IVs, names, credential IDs, retries) only when debug is on.
@@ -21,10 +22,19 @@ window.Texcret = {
   ubuf(b64s) { return Uint8Array.from(atob(b64s), c => c.charCodeAt(0)).buffer; },
   be16(n) { return new Uint8Array([(n >>> 8) & 0xff, n & 0xff]); },
   readBE16(u8, off) { return (u8[off] << 8) | u8[off + 1]; },
+  be32(n) { return new Uint8Array([(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]); },
+  concat(...parts) {
+    const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let off = 0;
+    for (const p of parts) { out.set(p, off); off += p.length; }
+    return out;
+  },
+  hex(u8) { return Array.from(u8, (b) => b.toString(16).padStart(2, "0")).join(""); },
   randBytes(n) { const a = new Uint8Array(n); crypto.getRandomValues(a); return a; },
 
   _secretsB64: [], // loaded from largeBlob on authenticate
   _passwords: [], // loaded by loadPassword() call
+  _docs: new Map(), // unlocked v3 document headers: docId hex -> { key, blockIds, header }
 
   // Default RP/user (can be overridden via setters)
   rp: null, // { id: location.hostname, name: "Tex(t Se)cret Amnesiac" },
@@ -39,9 +49,10 @@ window.Texcret = {
   },
 
   cleanSecrets() {
-    if (this._secretsB64.length > 0 || this._passwords.length > 0) {
+    if (this._secretsB64.length > 0 || this._passwords.length > 0 || this._docs.size > 0) {
       this._secretsB64 = [];
       this._passwords = [];
+      this._docs = new Map();
       this.log("🔐 Secrets removed.");
     }
   },
@@ -152,7 +163,7 @@ window.Texcret = {
       key = PBKDF2(passphrase, salt, iterations=200000, hash=SHA-256)
       algorithm: AES-GCM with 12-byte IV
   */
-  async deriveKeyFromPass(passphrase, salt) {
+  async deriveKeyFromPass(passphrase, salt, iterations = 200_000) {
     const passKey = await crypto.subtle.importKey(
       "raw", this.enc.encode(passphrase), { name: "PBKDF2" }, false, ["deriveKey"]
     );
@@ -161,7 +172,7 @@ window.Texcret = {
       {
         name: "PBKDF2",
         salt: salt,
-        iterations: 200_000,
+        iterations,
         hash: "SHA-256"
       },
       passKey,
@@ -247,14 +258,242 @@ window.Texcret = {
     return { dataIv, name, recipients, bodyOffset: off };
   },
 
-  /* ====== Encrypt flow ====== */
+  /* ====== Format v3 (see FORMAT.md) ======
+   * prefix = MAGIC3 (6) | version (1) = 3 | kind (1) | flags (1) = 0
+   * sealed (1):     prefix | dataIv (12) | nameLen (2) | name | recipients | ciphertext
+   * doc header (2): prefix | docId (16) | recipients | blockCount (2) | blockId (16)* | tag (32)
+   * doc block (3):  prefix | docId (16) | blockId (16) | dataIv (12) | ciphertext
+   * recipients = count (2) | { type (1) | len (2) | body }*
+   */
+  V3: {
+    SEALED: 1, DOC_HEADER: 2, DOC_BLOCK: 3,
+    R_SECRET: 0, R_PASSWORD: 1, KDF_PBKDF2: 1,
+    PBKDF2_ITERATIONS: 200_000, PBKDF2_MAX_ITERATIONS: 10_000_000,
+    // denial-of-service limits (same as texcret/v3.py)
+    MAX_RECIPIENTS: 256, MAX_PBKDF2_WORK: 20_000_000,
+    INFO_HEADER_MAC: "texcret/v3/header-mac",
+    INFO_BLOCK_KEY: "texcret/v3/block-key",
+    NO_KEY: "None of the provided secrets (and password) could unwrap the data key.",
+  },
+
+  isV3(u8) { return this.MAGIC3.every((b, i) => u8[i] === b); },
+
+  v3Prefix(kind) {
+    const p = new Uint8Array(9);
+    p.set(this.MAGIC3);
+    p[6] = 3;
+    p[7] = kind;
+    return p;
+  },
+
+  wrapAadV3(pfx, context, index, type) {
+    return this.concat(pfx, context, this.be16(index), new Uint8Array([type]));
+  },
+
+  parseV3(u8) {
+    const V = this.V3;
+    let off = 0;
+    const take = (n) => {
+      if (off + n > u8.length) throw new Error("Truncated texcret");
+      const out = u8.slice(off, off + n);
+      off += n;
+      return out;
+    };
+    const byte = () => take(1)[0];
+    const u16 = () => { const b = take(2); return (b[0] << 8) | b[1]; };
+    const u32 = (b) => ((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]) >>> 0;
+
+    if (!this.isV3(u8)) throw new Error("Bad magic / not a v3 texcret");
+    take(6);
+    const version = byte(), kind = byte(), flags = byte();
+    if (version !== 3) throw new Error(`Unsupported texcret version ${version}`);
+    if (![V.SEALED, V.DOC_HEADER, V.DOC_BLOCK].includes(kind)) throw new Error(`Unknown texcret kind ${kind}`);
+    if (flags !== 0) throw new Error(`Unsupported texcret flags ${flags}`);
+
+    const recipients = () => {
+      const out = [];
+      const count = u16();
+      if (count > V.MAX_RECIPIENTS) throw new Error(`${count} recipients (more than ${V.MAX_RECIPIENTS})`);
+      for (let i = 0; i < count; i++) {
+        const type = byte(), len = u16(), body = take(len);
+        const r = { type, supported: false };
+        let b = 0;
+        if (type === V.R_SECRET) {
+          if (len !== 16 + 12 + 48) throw new Error("Bad largeBlob recipient length");
+        } else if (type === V.R_PASSWORD) {
+          if (len < 1) throw new Error("Bad password recipient length");
+          if (body[0] !== V.KDF_PBKDF2) { out.push(r); continue; } // unknown KDF: skip
+          if (len !== 1 + 4 + 16 + 12 + 48) throw new Error("Bad password recipient length");
+          r.iterations = u32(body.slice(1, 5));
+          if (r.iterations < 1 || r.iterations > V.PBKDF2_MAX_ITERATIONS) {
+            throw new Error(`PBKDF2 iterations ${r.iterations} out of range`);
+          }
+          b = 5;
+        } else { out.push(r); continue; } // unknown type: skip
+        r.salt = body.slice(b, b + 16);
+        r.wrapIv = body.slice(b + 16, b + 28);
+        r.wrappedKey = body.slice(b + 28, b + 76);
+        r.supported = true;
+        out.push(r);
+      }
+      if (out.reduce((n, x) => n + (x.iterations || 0), 0) > V.MAX_PBKDF2_WORK) {
+        throw new Error("Password recipients need too much PBKDF2 work");
+      }
+      return out;
+    };
+
+    if (kind === V.SEALED) {
+      const dataIv = take(12);
+      const name = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(take(u16()));
+      const recips = recipients();
+      if (u8.length - off < 16) throw new Error("Truncated texcret");
+      return { kind, dataIv, name, recipients: recips, header: u8.slice(0, off), ciphertext: u8.slice(off) };
+    }
+    if (kind === V.DOC_HEADER) {
+      const docId = take(16);
+      const recips = recipients();
+      const blockIds = [];
+      for (let i = 0, n = u16(); i < n; i++) blockIds.push(take(16));
+      const signed = u8.slice(0, off);
+      const tag = take(32);
+      if (off !== u8.length) throw new Error("Trailing bytes after document header");
+      return { kind, docId, recipients: recips, blockIds, signed, tag };
+    }
+    const docId = take(16), blockId = take(16), dataIv = take(12);
+    if (u8.length - off < 16) throw new Error("Truncated texcret");
+    return { kind, docId, blockId, dataIv, header: u8.slice(0, off), ciphertext: u8.slice(off) };
+  },
+
+  _credentials() {
+    const V = this.V3;
+    return [
+      ...this._secretsB64.map((s) => [V.R_SECRET, s]),
+      ...this._passwords.map((p) => [V.R_PASSWORD, p]),
+    ];
+  },
+
+  // Wrap keyRaw for every secret, then every password: count (2) | records.
+  async wrapRecipientsV3(keyRaw, pfx, context) {
+    const V = this.V3;
+    const creds = this._credentials();
+    const parts = [this.be16(creds.length)];
+    for (const [i, [type, cred]] of creds.entries()) {
+      const salt = this.randBytes(16);
+      const wrapIv = this.randBytes(12);
+      const wrapKey = type === V.R_SECRET
+        ? await this.deriveAesKey(this.ubuf(cred), salt)
+        : await this.deriveKeyFromPass(cred, salt, V.PBKDF2_ITERATIONS);
+      const wrapped = new Uint8Array(await crypto.subtle.encrypt(
+        { name: "AES-GCM", iv: wrapIv, additionalData: this.wrapAadV3(pfx, context, i, type) }, wrapKey, keyRaw
+      ));
+      const body = type === V.R_SECRET
+        ? this.concat(salt, wrapIv, wrapped)
+        : this.concat(new Uint8Array([V.KDF_PBKDF2]), this.be32(V.PBKDF2_ITERATIONS), salt, wrapIv, wrapped);
+      parts.push(new Uint8Array([type]), this.be16(body.length), body);
+    }
+    return this.concat(...parts);
+  },
+
+  // Raw key from the first recipient any secret/password opens (secrets first), else null.
+  async unwrapKeyV3(recipients, pfx, context) {
+    const V = this.V3;
+    for (const [type, cred] of this._credentials()) {
+      for (const [i, r] of recipients.entries()) {
+        if (!r.supported || r.type !== type) continue;
+        const wrapKey = type === V.R_SECRET
+          ? await this.deriveAesKey(this.ubuf(cred), r.salt)
+          : await this.deriveKeyFromPass(cred, r.salt, r.iterations);
+        try {
+          const raw = new Uint8Array(await crypto.subtle.decrypt(
+            { name: "AES-GCM", iv: r.wrapIv, additionalData: this.wrapAadV3(pfx, context, i, type) },
+            wrapKey, r.wrappedKey
+          ));
+          this.log(type === V.R_SECRET
+            ? "✅ Unwrapped data key with one of your secrets."
+            : "✅ Unwrapped data key with the password.");
+          return raw;
+        } catch (_) {
+          this.dlog("🔁 Wrong secret for recipient; keep trying.");
+        }
+      }
+    }
+    return null;
+  },
+
+  async _gcmOpen(key, iv, ct, aad, what) {
+    try {
+      return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, key, ct));
+    } catch (_) {
+      throw new Error(`The ${what} was modified (authentication failed).`);
+    }
+  },
+
+  async _decryptV3(data) {
+    const V = this.V3;
+    const obj = this.parseV3(data);
+
+    if (obj.kind === V.SEALED) {
+      const raw = await this.unwrapKeyV3(obj.recipients, this.v3Prefix(V.SEALED), obj.dataIv);
+      if (!raw) throw new Error(V.NO_KEY);
+      const key = await crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["decrypt"]);
+      raw.fill(0);
+      const pt = await this._gcmOpen(key, obj.dataIv, obj.ciphertext, obj.header, "texcret");
+      return { buffer: pt, name: obj.name };
+    }
+
+    if (obj.kind === V.DOC_HEADER) {
+      const id = this.hex(obj.docId);
+      const bytes = this.hex(this.concat(obj.signed, obj.tag));
+      const known = this._docs.get(id);
+      if (known) {
+        if (known.header !== bytes) {
+          known.conflict = true; // same rule as the CLI: none of its blocks open
+          throw new Error("Conflicting document headers for one document.");
+        }
+        return { buffer: new Uint8Array(0), name: "", header: true };
+      }
+      const raw = await this.unwrapKeyV3(obj.recipients, this.v3Prefix(V.DOC_HEADER), obj.docId);
+      if (!raw) throw new Error(V.NO_KEY);
+      const docKey = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey"]);
+      raw.fill(0);
+      const macKey = await crypto.subtle.deriveKey(
+        { name: "HKDF", hash: "SHA-256", salt: obj.docId, info: this.enc.encode(V.INFO_HEADER_MAC) },
+        docKey, { name: "HMAC", hash: "SHA-256", length: 256 }, false, ["verify"]
+      );
+      if (!(await crypto.subtle.verify("HMAC", macKey, obj.tag, obj.signed))) {
+        throw new Error("The document header was modified (bad tag).");
+      }
+      this._docs.set(id, {
+        key: docKey, blockIds: new Set(obj.blockIds.map((b) => this.hex(b))), header: bytes, seen: new Set(),
+      });
+      this.log("🔑 Document header unlocked.");
+      return { buffer: new Uint8Array(0), name: "", header: true };
+    }
+
+    const doc = this._docs.get(this.hex(obj.docId));
+    if (!doc) throw new Error("Its document header is not loaded (decrypt the header first).");
+    if (doc.conflict) throw new Error("Conflicting document headers for its document.");
+    doc.seen.add(this.hex(obj.blockId));
+    if (!doc.blockIds.has(this.hex(obj.blockId))) {
+      throw new Error("The block is not listed in its document header (stale or copied block).");
+    }
+    const key = await crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt: obj.docId,
+        info: this.concat(this.enc.encode(V.INFO_BLOCK_KEY), obj.blockId) },
+      doc.key, { name: "AES-GCM", length: 256 }, false, ["decrypt"]
+    );
+    const pt = await this._gcmOpen(key, obj.dataIv, obj.ciphertext, obj.header, "document block");
+    return { buffer: pt, name: "---" };
+  },
+
+  /* ====== Encrypt flow: always writes a v3 sealed blob ====== */
   async encrypt(pt, name) {
     if (this._secretsB64.length == 0 && this._passwords.length == 0) {
       this.log("❌ No secrets loaded. Will not encrypt anything.");
       return;
     }
     try {
-      // 1) fresh AES-GCM-256 data key
+      // fresh AES-GCM-256 data key, wrapped for every secret and password
       const dataKey = await crypto.subtle.generateKey(
         { name: "AES-GCM", length: 256 },
         /* extractable */ true,
@@ -262,42 +501,22 @@ window.Texcret = {
       );
       const dataKeyRaw = new Uint8Array(await crypto.subtle.exportKey("raw", dataKey)); // 32 bytes
       const dataIv = this.randBytes(12);
-
-      // 2) encrypt plaintext
-      const ct = new Uint8Array(
-        await crypto.subtle.encrypt({ name: "AES-GCM", iv: dataIv }, dataKey, pt)
+      const pfx = this.v3Prefix(this.V3.SEALED);
+      const nameUtf8 = this.enc.encode(name);
+      const header = this.concat(
+        pfx, dataIv, this.be16(nameUtf8.length), nameUtf8,
+        await this.wrapRecipientsV3(dataKeyRaw, pfx, dataIv)
       );
+      dataKeyRaw.fill(0);
 
-      // 3) wrap dataKeyRaw for each secret
-      const recipEntries = [];
-      for (const secretB64 of this._secretsB64) {
-        const secretRaw = this.ubuf(secretB64);
-        const salt = this.randBytes(16);
-        const wrapIv = this.randBytes(12);
-        const wrapKey = await this.deriveAesKey(secretRaw, salt);
-        const wrappedKey = new Uint8Array(
-          await crypto.subtle.encrypt({ name: "AES-GCM", iv: wrapIv }, wrapKey, dataKeyRaw)
-        );
-        recipEntries.push({ salt, wrapIv, wrappedKey });
-      }
+      // the whole header is the AAD: no byte of it can change unnoticed
+      const ct = new Uint8Array(
+        await crypto.subtle.encrypt({ name: "AES-GCM", iv: dataIv, additionalData: header }, dataKey, pt)
+      );
+      const out = this.concat(header, ct);
 
-      for (const password of this._passwords) {
-        const salt = this.randBytes(16);
-        const wrapIv = this.randBytes(12);
-        const wrapKey = await this.deriveKeyFromPass(password, salt);
-        const wrappedKey = new Uint8Array(
-          await crypto.subtle.encrypt({ name: "AES-GCM", iv: wrapIv }, wrapKey, dataKeyRaw)
-        );
-        recipEntries.push({ salt, wrapIv, wrappedKey });
-      }
-
-      // 4) header + output
-      const header = this.makeHeaderV2(dataIv, name, recipEntries);
-      const out = new Uint8Array(header.length + ct.length);
-      out.set(header, 0);
-      out.set(ct, header.length);
-
-      this.log("🔒 Encrypted with a fresh data key and wrapped for", recipEntries.length, "recipient(s).");
+      this.log("🔒 Encrypted with a fresh data key and wrapped for",
+        this._secretsB64.length + this._passwords.length, "recipient(s).");
       this.dlog("iv (data):", this.b64(dataIv.buffer));
       this.dlog("name:", name);
       return out;
@@ -306,8 +525,26 @@ window.Texcret = {
     }
   },
 
-  /* ====== Decrypt flow (tries all secrets & recipients) ====== */
+  /* ====== Decrypt: v3 (sealed, document header, document block) or legacy v2 ======
+   * Returns { buffer, name } ({ header: true } and an empty buffer for a document
+   * header, which unlocks its blocks), or undefined on failure.
+   */
   async decrypt(data) {
+    if (!this.isV3(data)) return this.decryptV2(data);
+    try {
+      const res = await this._decryptV3(data);
+      if (!res.header) {
+        this.log("🔓 Decrypted.");
+        this.dlog("file name:", res.name);
+      }
+      return res;
+    } catch (e) {
+      this.log("❌ Decrypt error:", e.message);
+    }
+  },
+
+  /* ====== Legacy v2 decrypt (tries all secrets & recipients) ====== */
+  async decryptV2(data) {
     try {
       const { dataIv, name, recipients, bodyOffset } = this.parseHeaderV2(data);
       const ct = data.slice(bodyOffset);
@@ -384,11 +621,11 @@ window.Texcret = {
   },
 
   base64Pattern() {
-    // Define the base64-like pattern
-    return new RegExp(
-      String.raw`${this.b64(this.MAGIC2)}(?:[A-Za-z0-9+/=]|\s)*?(?=[^A-Za-z0-9+/=\s]|$)`,
-      "g"
-    );
+    // A v2 or v3 texcret: its magic in base64, then base64 runs separated by whitespace.
+    // A run that starts with another magic begins a new match, so adjacent texcrets stay
+    // separate. Each whitespace run is consumed once (linear time, no nested lookaheads).
+    const magic = `(?:${this.b64(this.MAGIC2)}|${this.b64(this.MAGIC3)})`;
+    return new RegExp(String.raw`${magic}[A-Za-z0-9+/=]*(?:\s+(?!${magic})[A-Za-z0-9+/=]+)*`, "g");
   },
 
   /* ====== Decrypt text content of all .texcreted elements ====== */
@@ -405,16 +642,34 @@ window.Texcret = {
     const base64Pattern = this.base64Pattern();
 
     const self = this;
+    const done = new Map(); // texcret text -> replacement
+
+    const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
     async function decryptText(text) {
-      const data = new Uint8Array(self.ubuf(text));
-      const res = await self.decrypt(data);
-      if (res) {
-        return self.dec.decode(res.buffer);
-      } else {
+      if (done.has(text)) return done.get(text);
+      let res, out = text;
+      try {
+        res = await self.decrypt(new Uint8Array(self.ubuf(text)));
+        if (res) out = res.header ? "" : strictUtf8.decode(res.buffer);
+      } catch (_) {
+        res = null; // not base64, or plaintext that isn't UTF-8: leave it as it is
+        out = text;
+      }
+      if (!res) {
         self.log("❌ A texcret could not be decrypted.");
         self.dlog("texcret:", text);
-        return text;
+      }
+      done.set(text, out);
+      return out;
+    }
+
+    function isDocHeader(text) {
+      try {
+        const u8 = new Uint8Array(self.ubuf(text));
+        return self.isV3(u8) && u8[7] === self.V3.DOC_HEADER;
+      } catch (_) {
+        return false;
       }
     }
 
@@ -424,37 +679,51 @@ window.Texcret = {
       let lastIndex = 0;
       let m;
 
-      const oldStyle = node.parentElement.style;
-      node.parentElement.style.color = "#cf2095";
-      node.parentElement.style.fontSize = "2.1em";
+      const style = node.parentElement.style;
+      const { color, fontSize } = style;
+      style.color = "#cf2095";
+      style.fontSize = "2.1em";
+      try {
+        // reset regex lastIndex
+        base64Pattern.lastIndex = 0;
 
-      // reset regex lastIndex
-      base64Pattern.lastIndex = 0;
+        while ((m = base64Pattern.exec(text)) !== null) {
+          // Append the part before match
+          result += text.slice(lastIndex, m.index);
 
-      while ((m = base64Pattern.exec(text)) !== null) {
-        // Append the part before match
-        result += text.slice(lastIndex, m.index);
+          // Generate async replacement
+          const replacement = await decryptText(m[0]);
+          result += replacement;
 
-        // Generate async replacement
-        const replacement = await decryptText(m[0]);
-        result += replacement;
+          lastIndex = base64Pattern.lastIndex;
+        }
 
-        lastIndex = base64Pattern.lastIndex;
+        // Append remaining tail
+        result += text.slice(lastIndex);
+
+        // Write back
+        node.nodeValue = result;
+      } finally {
+        style.color = color;
+        style.fontSize = fontSize;
       }
-
-      // Append remaining tail
-      result += text.slice(lastIndex);
-
-      // Write back
-      node.nodeValue = result;
-      node.parentElement.style = oldStyle;
     }
 
     try {
+      // Document headers first: they unlock the keys of their blocks.
+      for (const node of nodes) {
+        for (const m of (node.nodeValue || "").matchAll(base64Pattern)) {
+          if (isDocHeader(m[0])) await decryptText(m[0]);
+        }
+      }
       for (const node of nodes) {
         if (base64Pattern.test(node.nodeValue)) {
           await processTextNode(node);
         }
+      }
+      for (const doc of this._docs.values()) {
+        const missing = [...doc.blockIds].filter((id) => !doc.seen.has(id)).length;
+        if (missing) this.log(`⚠️ ${missing} block(s) listed in a document header are missing from the page.`);
       }
     } finally {
       this.cleanSecrets();

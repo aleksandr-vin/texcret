@@ -34,17 +34,24 @@ export function useCredential(T, cred) {
   else T._passwords.push(cred.password);
 }
 
+export const vectorsV3 = JSON.parse(readFileSync(`${ROOT}tests/vectors/v3.json`, "utf8"));
+
+/** Credentials (v3 vector `credentials` / negative `use`) into a Texcret instance. */
+export function useCredentials(T, creds) {
+  for (const c of creds) useCredential(T, c);
+}
+
 /**
- * A crypto object whose randomness replays the vector: generateKey() yields the
- * vector's data key, getRandomValues() yields data IV, then salt/wrapIv per
- * recipient — the exact order Texcret.encrypt() consumes them.
+ * A crypto object whose randomness replays `randomHex` in order: the first 32
+ * bytes are what generateKey() yields (the data key), the rest feed
+ * getRandomValues() (IVs, salts) — the order Texcret.encrypt() consumes them.
  */
-export function replayCrypto(v) {
+export function replayCrypto(randomHex) {
   const subtle = globalThis.crypto.subtle;
-  const queue = [hexToU8(v.data_iv_hex)];
-  for (const r of v.recipients) queue.push(hexToU8(r.salt_hex), hexToU8(r.wrap_iv_hex));
+  const [key, ...queue] = randomHex.map(hexToU8);
+  let keyUsed = false;
   return {
-    remaining: () => queue.length,
+    remaining: () => queue.length + (keyUsed ? 0 : 1),
     getRandomValues(a) {
       const next = queue.shift();
       if (!next || next.length !== a.length) throw new Error(`unexpected getRandomValues(${a.length})`);
@@ -54,8 +61,11 @@ export function replayCrypto(v) {
     subtle: new Proxy(subtle, {
       get(target, prop) {
         if (prop === "generateKey") {
-          return (alg, extractable, usages) =>
-            target.importKey("raw", hexToU8(v.data_key_hex), alg, extractable, usages);
+          return (alg, extractable, usages) => {
+            if (keyUsed) throw new Error("unexpected second generateKey()");
+            keyUsed = true;
+            return target.importKey("raw", key, alg, extractable, usages);
+          };
         }
         const val = Reflect.get(target, prop);
         return typeof val === "function" ? val.bind(target) : val;

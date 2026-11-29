@@ -1,0 +1,163 @@
+# Texcret binary format
+
+All integers are big-endian. All encryption is AES-256-GCM (12-byte IV, 16-byte tag).
+HKDF and HMAC use SHA-256. Every blob is base64-encoded when embedded in text.
+
+Readers accept v2 (`YKLB2\0`, legacy) and v3 (`TXC3\0\0`). Writers produce v3 only.
+
+## v3
+
+Every v3 object starts with the same 9 bytes:
+
+```
+MAGIC "TXC3\0\0" (6) | version (1) = 0x03 | kind (1) | flags (1) = 0x00
+```
+
+An unknown `version` or `kind`, or a non-zero `flags`, is a hard error.
+
+| kind | name            | what it is                                                       |
+|------|-----------------|------------------------------------------------------------------|
+| 0x01 | sealed          | self-contained: its own recipients, its own data key             |
+| 0x02 | document header | recipients + manifest for a document key shared by many blocks   |
+| 0x03 | document block  | ciphertext under a key derived from a document key               |
+
+Which one a writer produces is chosen at encryption time:
+
+- `texcret encrypt` (files), the browser's `Texcret.encrypt()` and `texcret texcret --per-block`
+  write **sealed** blobs.
+- `texcret texcret` (default, per-document) writes one **document header** per Markdown file and
+  one **document block** per `{% texcret %}` block. A file may also contain sealed blocks.
+
+### Recipients
+
+```
+recipCount (2) | recipient*
+recipient = type (1) | len (2) | body (len)
+```
+
+| type | body                                                                                 |
+|------|--------------------------------------------------------------------------------------|
+| 0x00 | largeBlob secret: `salt (16) | wrapIv (12) | wrappedKey (48)`                         |
+| 0x01 | password: `kdf (1) | kdf params | salt (16) | wrapIv (12) | wrappedKey (48)`          |
+| 0x02 | reserved: WebAuthn PRF (#5)                                                          |
+| 0x03 | reserved: X-Wing public key (#6)                                                     |
+
+Password KDFs:
+
+| kdf  | params                | wrap key                                                     |
+|------|-----------------------|--------------------------------------------------------------|
+| 0x01 | `iterations (4)`      | PBKDF2-HMAC-SHA256(password UTF-8, salt, iterations, 32)     |
+| 0x02 | reserved: Argon2id (#4) |                                                            |
+
+Record sizes: largeBlob body 76 bytes, PBKDF2 password body 81 bytes.
+
+Denial-of-service limits (readers reject the object): more than 256 recipients, a PBKDF2 iteration
+count outside 1..10,000,000, or more than 20,000,000 PBKDF2 iterations summed over an object's
+password recipients. Writers refuse to write an object with no recipients.
+
+largeBlob wrap key: `HKDF(ikm = secret, salt, info = "YK-largeBlob-text", 32)`.
+
+A recipient of an unknown type, or a password recipient with an unknown KDF, is skipped (forward
+compatibility). The `len` field lets readers skip it. A known type whose body has the wrong length
+is a hard error.
+
+Each `wrappedKey` is the AES-GCM encryption of a 32-byte key under the recipient's wrap key, with
+
+```
+wrapAAD = prefix (9) | context | recipientIndex (2) | recipientType (1)
+```
+
+where `prefix` is the 9 common bytes and `context` is `dataIv` (sealed) or `docId` (document
+header). Moving a wrap to another position, retyping it or moving it to another object makes it
+fail to open.
+
+Writers list largeBlob secrets first, then passwords; readers try secrets before passwords
+(HKDF is cheap, PBKDF2 is slow) and stop at the first recipient that opens.
+
+### Sealed (kind 0x01)
+
+```
+prefix (9) | dataIv (12) | nameLen (2) | name (UTF-8) | recipients | ciphertext
+```
+
+- `dataKey`: random 32 bytes, wrapped for every recipient (`context = dataIv`).
+- `ciphertext = AES-GCM(dataKey, dataIv, plaintext, AAD = every byte before the ciphertext)`.
+- `name` is the file name for `texcret encrypt`, `"---"` for inline texcrets. It is
+  authenticated; readers still use only its last path component.
+
+Writer randomness order: dataKey (32), dataIv (12), then per recipient salt (16), wrapIv (12).
+
+### Document header (kind 0x02)
+
+```
+prefix (9) | docId (16) | recipients | blockCount (2) | blockId (16) * blockCount | tag (32)
+```
+
+- `docKey`: random 32 bytes, wrapped for every recipient (`context = docId`).
+- `macKey = HKDF(ikm = docKey, salt = docId, info = "texcret/v3/header-mac", 32)`.
+- `tag = HMAC(macKey, every byte before the tag)`. A reader that unwraps `docKey` must verify
+  the tag before using the key; a wrong tag is a hard error (the header was modified).
+- The block IDs are the document's blocks in document order (the manifest).
+
+Writer randomness order: docId (16), docKey (32), then per recipient salt (16), wrapIv (12).
+
+When new blocks are added to a document that already has a header, the writer unlocks the
+header, keeps its recipients byte-for-byte, and writes a new manifest and tag. Blocks that claim
+the document but are not in the old manifest are not added to the new one.
+
+### Document block (kind 0x03)
+
+```
+prefix (9) | docId (16) | blockId (16) | dataIv (12) | ciphertext
+```
+
+- `blockKey = HKDF(ikm = docKey, salt = docId, info = "texcret/v3/block-key" | blockId, 32)`.
+- `ciphertext = AES-GCM(blockKey, dataIv, plaintext, AAD = every byte before the ciphertext)`.
+
+Writer randomness order: blockId (16), dataIv (12).
+
+Readers decrypt a document block only if its `blockId` is in the verified manifest of the header
+with the same `docId`. That catches blocks moved in from another document (different key), stale
+copies of a block (no longer listed) and, as a warning, deleted blocks (listed but absent).
+
+Identical copies of a header are treated as one. Two different headers with the same `docId` make
+every block of that document fail.
+
+Not detected:
+
+- rolling back a whole file (header and blocks together);
+- blocks reordered or duplicated within a document (the manifest order isn't enforced);
+- anyone who can open a document can also write a valid header and blocks for it (the tag is an
+  HMAC under the document key, not a signature), so it protects against outsiders only;
+- AES-GCM isn't key-committing: a malicious *writer* could make a blob that shows different
+  plaintext to different recipients. Writers are assumed honest.
+
+### In Markdown
+
+Each blob, header included, is its own block (base64 is decoded strictly: whitespace is ignored,
+anything after the padding is an error):
+
+```
+[Texcret start]: #
+
+VFhDMwAAAwIA...
+
+[Texcret end]: #
+```
+
+`texcret texcret` puts the header immediately before the first block of the document.
+`texcret detexcret` drops the header once none of its blocks is left encrypted, so the next
+`texcret texcret` starts a new document with the current recipients.
+
+In the browser, a decrypted header's text is replaced with nothing; headers are processed before
+blocks.
+
+## v2 (legacy, read-only)
+
+```
+MAGIC "YKLB2\0" (6) | dataIv (12) | nameLen (2) | name | recipCount (2) |
+  { salt (16) | wrapIv (12) | wrapLen (2) | wrappedKey }* | ciphertext
+```
+
+No AAD anywhere, no recipient types: each recipient is tried as a largeBlob secret and as a
+password. PBKDF2 iterations are fixed at 200,000.
