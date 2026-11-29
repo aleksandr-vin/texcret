@@ -203,7 +203,7 @@ def test_too_many_passwords_leaves_the_source_file_alone(cheap_kdf_at_default_co
     pws = [P.gen_passphrase() for _ in range(33)]
     monkeypatch.setattr(tx_cmd, "prep_secrets", lambda *a, **k: ([], pws))
     r = runner.invoke(app, ["texcret", str(f), "--in-file"])
-    assert "too many passwords" in r.output
+    assert "too many passwords" in r.output and r.exit_code == 13
     assert f.read_text() == "{% texcret %}secret{% endtexcret %}"
 
 
@@ -302,7 +302,7 @@ def test_hibp_network_errors_stop_encryption(monkeypatch, exc):
     assert "Breach check failed" in said[0]
 
 
-def test_gate_runs_per_block_but_not_when_a_header_is_reused(tmp_path, monkeypatch):
+def test_gate_checks_only_passwords_that_will_read_the_blocks(tmp_path, monkeypatch):
     f, strong = tmp_path / "a.md", P.gen_passphrase()
     f.write_text("{% texcret %}one{% endtexcret %}")
     creds = [([], [strong])]
@@ -329,3 +329,15 @@ def test_reusing_a_pbkdf2_header_warns(tmp_path, monkeypatch):
     monkeypatch.setattr(tx_cmd, "prep_secrets", lambda *a, **k: ([secret], []))
     r = runner.invoke(app, ["texcret", str(f), "--in-file"])
     assert r.exit_code == 0 and "PBKDF2 password recipient" in r.output
+
+
+def test_reusing_a_header_gates_the_password_that_opens_it(tmp_path, monkeypatch):
+    f = tmp_path / "a.md"
+    f.write_text("{% texcret %}one{% endtexcret %}")
+    tx_cmd.process_texcret_blocks(f, f, [], ["password123"], pretty=True)
+    f.write_text(f.read_text() + "{% texcret %}two{% endtexcret %}")
+    before = f.read_text()
+    monkeypatch.setattr(tx_cmd, "prep_secrets", lambda *a, **k: ([], ["password123"]))
+    assert runner.invoke(app, ["texcret", str(f), "--in-file"]).exit_code == 12
+    assert f.read_text() == before
+    assert runner.invoke(app, ["texcret", str(f), "--in-file", "--allow-weak-password"]).exit_code == 0

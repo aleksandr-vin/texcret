@@ -9,27 +9,19 @@ const SRC = readFileSync(`${ROOT}public/texcret.js`, "utf8");
 
 const VENDOR_DIR = `${ROOT}public/vendor/`;
 
-/** Evaluate the vendored browser bundles once, the way a <script> tag would (globals on `this`). */
-function evalVendor() {
-  const g = {};
-  for (const f of [
-    "zxcvbn-ts-core-4.2.0/zxcvbn-ts.js",
-    "zxcvbn-ts-language-common-4.1.3/zxcvbn-ts.js",
-    "zxcvbn-ts-language-en-4.1.1/zxcvbn-ts.js",
-    "eff-large-wordlist-2016-07-18.js",
-  ]) {
-    new Function(readFileSync(VENDOR_DIR + f, "utf8")).call(g);
-  }
-  // hash-wasm's UMD: without module/define it would assign globalThis.hashwasm; give it `exports` instead
-  const mod = { exports: {} };
-  new Function("module", "exports", "define", readFileSync(VENDOR_DIR + "hash-wasm-4.12.0/argon2.umd.min.js", "utf8"))(
-    mod, mod.exports, undefined,
-  );
-  g.hashwasm = mod.exports;
-  return g;
+/** Run one vendored file the way its <script> tag would; returns what it hands to the element. */
+export function runVendorFile(path, globals = {}) {
+  const currentScript = {};
+  const env = { document: { currentScript }, ...globals };
+  new Function(...Object.keys(env), readVendorFile(path).toString())(...Object.values(env));
+  return currentScript.texcretExports;
 }
-let vendorGlobals;
-export const vendor = () => (vendorGlobals ??= evalVendor());
+const exportsOf = new Map();
+/** Same, by published path ("vendor/..."), run once and shared. */
+export function vendorExports(path) {
+  if (!exportsOf.has(path)) exportsOf.set(path, runVendorFile(path.replace(/^vendor\//, "")));
+  return exportsOf.get(path);
+}
 export const readVendorFile = (path) => readFileSync(VENDOR_DIR + path);
 
 export const vectors = JSON.parse(readFileSync(`${ROOT}tests/vectors/v2.json`, "utf8"));
@@ -56,7 +48,7 @@ export function loadTexcret({ crypto = globalThis.crypto, globals = {}, withVend
   new Function(...Object.keys(env), SRC)(...Object.values(env));
   if (withVendor) {
     for (const [name, v] of Object.entries(window.Texcret.VENDOR)) {
-      window.Texcret._vendorLoads[name] = Promise.resolve(v.get(vendor()[v.global]));
+      window.Texcret._vendorLoads[name] = { promise: Promise.resolve(v.get(vendorExports(v.path))) };
     }
   }
   if (argon2) window.Texcret.V3.ARGON2 = { ...argon2 };

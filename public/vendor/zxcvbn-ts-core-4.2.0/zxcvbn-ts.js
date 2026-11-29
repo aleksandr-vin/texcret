@@ -1,3 +1,4 @@
+(function(E){(function(module,exports,define){
 this.zxcvbnts = this.zxcvbnts || {};
 this.zxcvbnts.core = (function (exports) {
     'use strict';
@@ -2919,3 +2920,5 @@ this.zxcvbnts.core = (function (exports) {
 
 })({});
 //# sourceMappingURL=zxcvbn-ts.js.map
+
+}).call(E,{},E);document.currentScript.texcretExports=E;})({});

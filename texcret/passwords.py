@@ -18,7 +18,7 @@ from zxcvbn import zxcvbn
 MIN_SCORE = 4  # zxcvbn score 0..4; 4 = "very unguessable" (more than 10^10 guesses)
 DEFAULT_WORDS = 6  # EFF large wordlist: log2(7776) = 12.9 bits a word, so 6 words is about 77 bits
 HIBP_RANGE_URL = "https://api.pwnedpasswords.com/range/"
-ZXCVBN_MAX_LEN = 256  # same as zxcvbn-ts; past this only the prefix is scored
+ZXCVBN_MAX_LEN = 128  # zxcvbn gets slow on long input; past this only the prefix is scored
 
 
 @dataclass

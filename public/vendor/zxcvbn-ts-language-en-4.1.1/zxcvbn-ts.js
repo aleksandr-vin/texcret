@@ -1,3 +1,4 @@
+(function(E){(function(module,exports,define){
 this.zxcvbnts = this.zxcvbnts || {};
 this.zxcvbnts["language-en"] = (function (exports) {
   'use strict';
@@ -93,3 +94,5 @@ this.zxcvbnts["language-en"] = (function (exports) {
 
 })({});
 //# sourceMappingURL=zxcvbn-ts.js.map
+
+}).call(E,{},E);document.currentScript.texcretExports=E;})({});

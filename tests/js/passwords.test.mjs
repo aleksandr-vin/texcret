@@ -5,9 +5,10 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { loadTexcret, vendor, readVendorFile, vectorsV3, useCredentials, b64ToU8 } from "./harness.mjs";
+import { loadTexcret, vendorExports, runVendorFile, readVendorFile, vectorsV3, useCredentials, b64ToU8 } from "./harness.mjs";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
+const WORDLIST = vendorExports("vendor/eff-large-wordlist-2016-07-18.js").texcretWordlist;
 const WEAK = ["password", "password123", "qwertyuiop", "Summer2024!", "aaaaaaaaaaaa"];
 
 test("every vendored file matches the SRI hash texcret.js pins", () => {
@@ -18,10 +19,41 @@ test("every vendored file matches the SRI hash texcret.js pins", () => {
   }
 });
 
+// sha384 of the files as they are in the npm tarballs (hash-wasm 4.12.0, zxcvbn-ts 4.2.0/4.1.3/4.1.1)
+const UPSTREAM = {
+  argon2: "sha384-tP0Wy54CKmng7i9EoTlPySD0hBx6Octj0VS6MfwlnUu111MPa+JLm0CCbep6XJ1W",
+  zxcvbnCore: "sha384-/Bct/gOHeClYXAzAH6Kzdod1PDRfleHFnhI1HNabMVxGgT+hZmZPj+M6IutBvcex",
+  zxcvbnCommon: "sha384-n5wSZfoE49tPi99XOYqNHKP5DFivTXQ0y5PU3r6r8G0fmDa4vVfF796xRWeGBeqs",
+  zxcvbnEn: "sha384-Lnk2I6AHeqDi+LYjblWTCKHvdA3616L8NjiQdr6bm3cnCOaQxx0wCR5UwE9X72BL",
+};
+
+test("a vendored file is the upstream file plus a wrapper", () => {
+  const { Texcret } = loadTexcret();
+  const pre = "(function(E){(function(module,exports,define){\n", post = "\n}).call(E,{},E);document.currentScript.texcretExports=E;})({});\n";
+  for (const [name, hash] of Object.entries(UPSTREAM)) {
+    const b = readVendorFile(Texcret.VENDOR[name].path.replace(/^vendor\//, ""));
+    assert.equal(b.subarray(0, pre.length).toString(), pre);
+    assert.equal(b.subarray(b.length - post.length).toString(), post);
+    const inner = b.subarray(pre.length, b.length - post.length);
+    assert.equal("sha384-" + createHash("sha384").update(inner).digest("base64"), hash, name);
+  }
+});
+
+test("vendored files ignore the page's AMD loader and leave no globals", () => {
+  const { Texcret } = loadTexcret();
+  const before = Object.keys(globalThis).length;
+  const define = Object.assign(() => assert.fail("define() called"), { amd: {} });
+  for (const v of Object.values(Texcret.VENDOR)) {
+    assert.ok(v.get(runVendorFile(v.path.replace(/^vendor\//, ""), { define })));
+  }
+  assert.equal(Object.keys(globalThis).length, before);
+  for (const g of ["hashwasm", "zxcvbnts", "texcretWordlist"]) assert.ok(!(g in globalThis), g);
+});
+
 test("the browser wordlist is the CLI's EFF large wordlist", () => {
   const txt = readFileSync(`${ROOT}texcret/data/eff_large_wordlist.txt`, "utf8");
   const words = txt.split("\n").filter((l) => l.trim()).map((l) => l.split("\t")[1]);
-  assert.deepEqual(vendor().texcretWordlist, words);
+  assert.deepEqual(WORDLIST, words);
   assert.equal(new Set(words).size, 7776);
 });
 
@@ -59,7 +91,7 @@ test("decrypting old content never checks strength", async () => {
 
 test("generated passphrases: 6 words from the list, and they pass the gate", async () => {
   const { Texcret } = loadTexcret();
-  const wl = new Set(vendor().texcretWordlist);
+  const wl = new Set(WORDLIST);
   for (let i = 0; i < 50; i++) {
     const words = (await Texcret.genPassphrase(6, " ")).split(" "); // "-" also occurs inside 4 list words
     assert.equal(words.length, 6);
@@ -76,7 +108,7 @@ test("the generator rejects out-of-range draws instead of using modulo (no bias)
   const crypto = { ...globalThis.crypto, subtle: globalThis.crypto.subtle,
     getRandomValues(a) { a[0] = draws.shift(); return a; } };
   const { Texcret } = loadTexcret({ crypto });
-  const wl = vendor().texcretWordlist;
+  const wl = WORDLIST;
   assert.equal(await Texcret.genPassphrase(2), `${wl[0]}-${wl[5]}`);
   assert.equal(draws.length, 0);
 });
@@ -102,11 +134,12 @@ test("secrets-only encryption needs no vendored code at all", async () => {
 
 // ---- the loader ----
 
-/** A fake page: appended scripts define exactly the global the real file would. */
+/** A fake page: appended scripts run the real vendored file (or `define` replaces its exports). */
 function fakePage({ fail = () => false, define } = {}) {
   const added = [];
-  const page = { added, window: null };
+  const page = { added };
   page.document = {
+    baseURI: "https://example.org/blog/post.html",
     currentScript: { src: "https://example.org/texcret/texcret.js" },
     createElement: (tag) => ({ tag, remove() {} }),
     head: {
@@ -114,32 +147,22 @@ function fakePage({ fail = () => false, define } = {}) {
         added.push(s);
         setTimeout(() => {
           if (fail(s)) return s.onerror();
-          const w = page.window, v = vendor();
-          if (s.src.includes("eff-large-wordlist")) w.texcretWordlist = define?.wordlist ?? v.texcretWordlist;
-          else if (s.src.includes("hash-wasm")) w.hashwasm = v.hashwasm;
-          else {
-            const key = ["core", "language-common", "language-en"].find((k) => s.src.includes(`zxcvbn-ts-${k}-`));
-            w.zxcvbnts = w.zxcvbnts || {};
-            w.zxcvbnts[key] = v.zxcvbnts[key];
-          }
+          s.texcretExports = define ?? vendorExports(s.src.slice(s.src.indexOf("vendor/")));
           s.onload();
         }, 0);
       },
     },
   };
-  page.load = () => {
-    const r = loadTexcret({ withVendor: false, globals: { document: page.document, setTimeout } });
-    page.window = r.window;
-    return r;
-  };
+  page.load = () => loadTexcret({ withVendor: false, globals: { document: page.document, setTimeout } });
   return page;
 }
+const tick = () => new Promise((r) => setTimeout(r, 5));
 const paths = (page) => page.added.map((s) => s.src.replace("https://example.org/texcret/", ""));
 
 test("Argon2 is preloaded, the rest on first use; pinned, once each, next to texcret.js", async () => {
   const page = fakePage();
   const { Texcret } = page.load();
-  await Texcret._vendor("argon2");
+  await tick(); // nothing asked for it: the script itself preloads
   assert.deepEqual(paths(page), [Texcret.VENDOR.argon2.path]);
   await Texcret.loadPassword(await Texcret.genPassphrase());
   assert.ok(await Texcret.encrypt(Texcret.enc.encode("x"), "---"));
@@ -156,28 +179,33 @@ test("a password texcret opens offline after the page loaded", async () => {
   let offline = false;
   const page = fakePage({ fail: () => offline });
   const { Texcret } = page.load();
-  await Texcret._vendor("argon2"); // the preload
+  await tick(); // the preload
   offline = true;
   const v = vectorsV3.vectors.find((x) => x.id === "sealed-argon2-password");
   useCredentials(Texcret, v.credentials);
   assert.ok(await Texcret.decrypt(b64ToU8(v.blob_b64)));
 });
 
-test("globals already on the page are neither used nor lost", async () => {
+test("vendorBase may be relative to the page", async () => {
   const page = fakePage();
-  const { Texcret, window } = page.load();
-  const foreign = { zxcvbnts: { core: { old: true } }, texcretWordlist: ["evil"] };
-  Object.assign(window, foreign);
-  assert.equal((await Texcret.genPassphrase(6, " ")).split(" ").length, 6);
-  assert.equal((await Texcret.passwordStrength("password123")).ok, false);
-  await Texcret.preload();
-  assert.equal(window.zxcvbnts, foreign.zxcvbnts);
-  assert.equal(window.texcretWordlist, foreign.texcretWordlist);
-  assert.ok(!("hashwasm" in window));
+  const { Texcret } = page.load();
+  Texcret.vendorBase = "/static/texcret/";
+  await Texcret.genPassphrase();
+  assert.equal(page.added.at(-1).src, "https://example.org/static/texcret/" + Texcret.VENDOR.wordlist.path);
+});
+
+test("a blocked library is not refetched for every recipient", async () => {
+  const page = fakePage({ fail: () => true });
+  const { Texcret } = page.load();
+  await tick();
+  const v = vectorsV3.vectors.find((x) => x.id === "sealed-argon2-mixed");
+  Texcret._passwords = ["one wrong password", "another wrong one"];
+  assert.equal(await Texcret.decrypt(b64ToU8(v.blob_b64)), undefined);
+  assert.equal(page.added.length, 1);
 });
 
 test("a wordlist of the right length but repeated words is refused", async () => {
-  const page = fakePage({ define: { wordlist: Array(7776).fill("same") } });
+  const page = fakePage({ define: { texcretWordlist: Array(7776).fill("same") } });
   const { Texcret } = page.load();
   await assert.rejects(Texcret.genPassphrase(), /Corrupt wordlist/);
 });
@@ -190,6 +218,7 @@ test("a vendored script that doesn't load fails encryption cleanly, and is retri
   assert.equal(await Texcret.encrypt(Texcret.enc.encode("x"), "---"), undefined);
   assert.ok(logs.some((l) => l.startsWith("❌ Encrypt error: Could not load vendor/")), logs.join("\n"));
   fail = false;
+  Texcret.VENDOR_RETRY_MS = 0; // don't wait in the test
   assert.ok(await Texcret.encrypt(Texcret.enc.encode("x"), "---"));
 });
 

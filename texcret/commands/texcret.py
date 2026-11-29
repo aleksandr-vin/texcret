@@ -13,6 +13,13 @@ from texcret.utils import prep_secrets, has_blocks
 from texcret.constants import TEXCRET_BLOCK_RE
 
 
+def opens(header: v3.DocHeader, password: str) -> bool:
+    try:
+        return v3.unlock_doc(header, [], [password]) is not None
+    except v3.KdfError:
+        return False
+
+
 def process_texcret_blocks(
     in_path: Path,
     out_path: Path,
@@ -20,7 +27,7 @@ def process_texcret_blocks(
     used_passwords,
     pretty: bool,
     per_block: bool = False,
-    check_passwords: t.Callable[[], None] = lambda: None,
+    check_passwords: t.Callable[[t.Sequence[str]], None] = lambda pws: None,
 ):
     """Encrypt the content inside
 
@@ -35,8 +42,8 @@ def process_texcret_blocks(
     secrets/passwords), otherwise a new one is placed before the first block.
     With per_block, every block is a self-contained sealed blob.
 
-    check_passwords runs before the passwords become recipients (a new header or
-    sealed blobs), not when an existing header is reused; it raises to stop.
+    check_passwords gets the passwords that will be able to read the new blocks (all of
+    them, or when a header is reused only the ones that open it); it raises to stop.
     """
 
     text = in_path.read_text(encoding="utf-8")
@@ -66,6 +73,7 @@ def process_texcret_blocks(
                     "detexcret it and texcret it again.",
                     fg="yellow",
                 )
+            check_passwords([p for p in used_passwords if opens(old_header.obj, p)])
             if any(isinstance(r.kdf, v3.Pbkdf2) for r in old_header.obj.recipients):
                 typer.secho(
                     f"WARNING: {in_path}'s document header has a PBKDF2 password recipient from before Argon2id. "
@@ -74,10 +82,10 @@ def process_texcret_blocks(
                     fg="red",
                 )
         else:
-            check_passwords()
+            check_passwords(used_passwords)
             doc = v3.Doc.new(storage_secrets, used_passwords)
     else:
-        check_passwords()
+        check_passwords(used_passwords)
     new_ids = set()
 
     def repl(match: re.Match):
@@ -176,13 +184,14 @@ def texcret(
         reset_external_cache=reset_external_cache,
     )
 
-    @lru_cache(maxsize=1)  # once per run, and only if some file needs new recipients
-    def check_passwords():
-        if used_passwords and not passwords.gate(
-            used_passwords, allow_weak=allow_weak_password, hibp=hibp, echo=lambda m: typer.secho(m, fg="red")
+    @lru_cache(maxsize=None)  # each set of passwords once per run
+    def check(pws: t.Tuple[str, ...]):
+        if pws and not passwords.gate(
+            pws, allow_weak=allow_weak_password, hibp=hibp, echo=lambda m: typer.secho(m, fg="red")
         ):
             raise typer.Exit(12)
 
+    skipped = False
     for p in track(action_paths, description="Texcreting"):
         if in_file:
             dst = p
@@ -192,12 +201,15 @@ def texcret(
         try:
             process_texcret_blocks(
                 p, dst, storage_secrets, used_passwords, pretty=pretty, per_block=per_block,
-                check_passwords=check_passwords,
+                check_passwords=lambda pws: check(tuple(pws)),
             )
         except ValueError as e:
             typer.secho(f"Skipped {p}: {e}", fg="red")
+            skipped = True
             continue
         if p == dst:
             print(f"Processed {p}")
         else:
             print(f"Processed {p} -> {dst}")
+    if skipped:  # plaintext was left behind: a pre-commit hook must notice
+        raise typer.Exit(13)

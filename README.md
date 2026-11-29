@@ -232,14 +232,18 @@ produces, so only regenerate on purpose:
     uv run python tests/vectors/generate_v3.py
 
 The browser's Argon2id ([hash-wasm](https://github.com/Daninet/hash-wasm)), password strength
-([zxcvbn-ts](https://github.com/zxcvbn-ts/zxcvbn)) and wordlist are vendored, unmodified, in
-`public/vendor/` (versions in the folder names, licenses next to them). `texcret.js` loads them from
+([zxcvbn-ts](https://github.com/zxcvbn-ts/zxcvbn)) and wordlist are vendored in `public/vendor/`
+(versions in the folder names, licenses next to them). Each file is the upstream file inside a
+one-line wrapper that keeps it off the page's globals and AMD loader. `texcret.js` loads them from
 next to itself (or `Texcret.vendorBase`), pinned by Subresource Integrity (`Texcret.VENDOR`): Argon2
-with the page, so passwords work offline, and the rest on first use or `Texcret.preload()`; the tests check
-the pins against the files. To update one, replace its files from the npm tarball
-(`npm pack <name>@<version>`) and update the path and `sha384-` hash in `Texcret.VENDOR`
-(`openssl dgst -sha384 -binary <file> | base64`). Pages that embed `texcret.js` from another origin
-need it served with CORS (GitHub Pages does), and a Content-Security-Policy, if any, must allow
-`'wasm-unsafe-eval'` for Argon2id. Pages with an AMD loader (RequireJS) aren't supported.
+with the page, so passwords work offline, and the rest on first use or `Texcret.preload()`. The tests
+check the pins, and that unwrapped files match the recorded upstream hashes. To update one, wrap the
+file from the npm tarball (`npm pack <name>@<version>`) the same way, then update its path and hash in
+`Texcret.VENDOR` (`openssl dgst -sha384 -binary <file> | base64`) and the upstream hash in
+`tests/js/passwords.test.mjs`.
+
+Pages that embed `texcret.js` from another origin need it served with CORS (GitHub Pages does), and a
+Content-Security-Policy, if any, must allow `'wasm-unsafe-eval'` for Argon2id. Pages opened from
+`file://` can't load Argon2id; serve them over HTTP(S).
 
 CI runs both suites on Gitea (`.gitea/workflows/ci.yml`).

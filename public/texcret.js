@@ -42,76 +42,65 @@ window.Texcret = {
   VENDOR: {
     argon2: {
       path: "vendor/hash-wasm-4.12.0/argon2.umd.min.js",
-      global: "hashwasm",
-      integrity: "sha384-tP0Wy54CKmng7i9EoTlPySD0hBx6Octj0VS6MfwlnUu111MPa+JLm0CCbep6XJ1W",
-      get: (g) => g && g.argon2id && g,
+      integrity: "sha384-5Ko+VxfxD9Knf3Pn2bwveToX4HXIJbELnxOrB+QeQXqb9kdai/8fEQsPZPZhR650",
+      get: (e) => e.argon2id && e,
     },
     zxcvbnCore: {
       path: "vendor/zxcvbn-ts-core-4.2.0/zxcvbn-ts.js",
-      global: "zxcvbnts",
-      integrity: "sha384-/Bct/gOHeClYXAzAH6Kzdod1PDRfleHFnhI1HNabMVxGgT+hZmZPj+M6IutBvcex",
-      get: (g) => g && g.core,
+      integrity: "sha384-bWwtz+cyfrZp0e7BltI0uXc9mw/SBMhHhRkgkbD3PgSS/488TCXvowq31isVMJZD",
+      get: (e) => e.zxcvbnts && e.zxcvbnts.core,
     },
     zxcvbnCommon: {
       path: "vendor/zxcvbn-ts-language-common-4.1.3/zxcvbn-ts.js",
-      global: "zxcvbnts",
-      integrity: "sha384-n5wSZfoE49tPi99XOYqNHKP5DFivTXQ0y5PU3r6r8G0fmDa4vVfF796xRWeGBeqs",
-      get: (g) => g && g["language-common"],
+      integrity: "sha384-V3AhjDbjcuDyScYK/rPhojlu//ABBaiqUYLlqo97iVZwWU5+8Q0J2uKoiprgaF+K",
+      get: (e) => e.zxcvbnts && e.zxcvbnts["language-common"],
     },
     zxcvbnEn: {
       path: "vendor/zxcvbn-ts-language-en-4.1.1/zxcvbn-ts.js",
-      global: "zxcvbnts",
-      integrity: "sha384-Lnk2I6AHeqDi+LYjblWTCKHvdA3616L8NjiQdr6bm3cnCOaQxx0wCR5UwE9X72BL",
-      get: (g) => g && g["language-en"],
+      integrity: "sha384-NGSMeYedPuH+Jgm5JksvuJ5xrV2egz9uULsg0AQ4DtF62CZfQjPAdXi+soYitTOV",
+      get: (e) => e.zxcvbnts && e.zxcvbnts["language-en"],
     },
     wordlist: {
       path: "vendor/eff-large-wordlist-2016-07-18.js",
-      global: "texcretWordlist",
-      integrity: "sha384-umKX7ImgBSdH9NiEYe0Ydw0Q/8BsfnbfJF1yiwQ79rPdKJtGxMVwfvCr6MFRFeWC",
-      get: (g) => g,
+      integrity: "sha384-O9tqYGwThxQqe48zYQFALQOjanNWodDTC6bq+RMRP499ttEASg43Yw5ogkQS+A37",
+      get: (e) => e.texcretWordlist,
     },
   },
   // Where vendor/ lives; set it when texcret.js is a module or bundled (no document.currentScript).
+  // A URL, relative to the page, ending in "/" (or of a file next to vendor/).
   vendorBase: (() => { try { return document.currentScript.src; } catch (_) { return ""; } })(),
   _vendorLoads: {}, // name -> promise of its exports
-  _vendorQueue: Promise.resolve(), // one script at a time: they share globals
+  VENDOR_RETRY_MS: 5000, // a failed load is remembered this long (not refetched per recipient)
 
-  // Always the pinned file: a global some other script left on the page is never used (and is put back).
   _vendor(name) {
-    if (!this._vendorLoads[name]) {
-      const load = this._vendorQueue.then(() => this._loadVendorScript(this.VENDOR[name]));
-      this._vendorQueue = load.catch(() => {});
-      this._vendorLoads[name] = load.catch((e) => { delete this._vendorLoads[name]; throw e; }); // retry next time
-    }
-    return this._vendorLoads[name];
+    const now = Date.now();
+    const known = this._vendorLoads[name];
+    if (known && !(known.failedAt !== undefined && now - known.failedAt >= this.VENDOR_RETRY_MS)) return known.promise;
+    const load = { promise: this._loadVendorScript(this.VENDOR[name]) };
+    load.promise.catch(() => { load.failedAt = Date.now(); });
+    this._vendorLoads[name] = load;
+    return load.promise;
   },
 
-  _loadVendorScript(v) {
+  // The vendored files are wrapped (see README): they hand their exports to their own <script>
+  // element, so the host page's globals and AMD loader are neither used nor touched.
+  async _loadVendorScript(v) {
+    if (typeof document === "undefined" || !this.vendorBase) {
+      throw new Error(`${v.path} is not loaded and can't be fetched here`);
+    }
+    const src = new URL(v.path, new URL(this.vendorBase, document.baseURI)).href;
     return new Promise((resolve, reject) => {
-      if (typeof document === "undefined" || !this.vendorBase) {
-        reject(new Error(`${v.path} is not loaded and can't be fetched here`));
-        return;
-      }
-      const had = Object.prototype.hasOwnProperty.call(window, v.global);
-      const before = had ? window[v.global] : undefined;
-      window[v.global] = undefined;
-      const finish = () => {
-        const got = v.get(window[v.global]);
-        if (had) window[v.global] = before;
-        else delete window[v.global];
-        s.remove();
-        return got;
-      };
       const s = document.createElement("script");
-      s.src = new URL(v.path, this.vendorBase).href;
+      s.src = src;
       s.integrity = v.integrity;
       s.crossOrigin = "anonymous";
       s.onload = () => {
-        const got = finish();
+        const got = s.texcretExports && v.get(s.texcretExports);
+        s.remove();
         got ? resolve(got) : reject(new Error(`${v.path} loaded but did not define what it should`));
       };
       s.onerror = () => {
-        finish();
+        s.remove();
         reject(new Error(`Could not load ${v.path} (missing, blocked, or its hash doesn't match)`));
       };
       document.head.appendChild(s);

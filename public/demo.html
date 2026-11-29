@@ -195,7 +195,7 @@
         return;
       }
       await Texcret.loadPassword(pass, onOk = () => {
-        secretsLoaded += 1;
+        secretsLoaded = Texcret._secretsB64.length + Texcret._passwords.length;
         $("#authState").textContent = "" + (secretsLoaded) + " secret(s): loaded (last is password)";
         $("#authState").className = "ok";
       }, onError = (msg) => {
@@ -266,6 +266,7 @@
     });
     $("#forget-pass").onclick = () => {
       Texcret.clearPasswords();
+      $("#password").value = $("#confirm").value = $("#pass-strength").textContent = "";
       secretsLoaded = Texcret._secretsB64.length;
       $("#authState").textContent = secretsLoaded ? secretsLoaded + " secret(s): loaded" : "(secret not loaded)";
       $("#authState").className = secretsLoaded ? "ok" : "muted";
