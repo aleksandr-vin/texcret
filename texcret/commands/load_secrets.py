@@ -150,7 +150,6 @@ def load_secrets(
         cert, key, origin, port, timeout=timeout, bridge_base_url=bridge_base_url
     )
     print(f"[green]✅ secrets loaded ({len(sec)} bytes).[/green]")
-    print(sec)
     st = ensure_state(origin)
     st["secrets"] = sec
     save_state(origin, st)

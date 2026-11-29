@@ -1,3 +1,4 @@
+import itertools
 import typing as t
 from pathlib import Path
 import re
@@ -11,10 +12,9 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from texcret.utils import (
     prep_secrets,
-    derive_wrapkey_from_passkey,
-    derive_wrapkey_from_password,
     parse_header_v2,
     has_blocks,
+    unwrap_data_key,
 )
 from texcret.constants import TEXCRETED_BLOCK_RE
 
@@ -35,52 +35,33 @@ def process_texcreted_blocks(
     text = in_path.read_text(encoding="utf-8")
 
     # Replacement: uppercase the inner block
+    counter = itertools.count(1)
+
     def repl(match: re.Match):
+        n = next(counter)
         inner = match.group(1)
         stripped = inner.strip()
         blob = base64.decodebytes(stripped.encode(encoding="utf-8"))
         hdr = parse_header_v2(blob)
         ct = blob[hdr.body_off :]
 
-        data_key_raw: t.Optional[bytes] = None
-
-        # Try secrets
-        for sec in storage_secrets:
-            for r in hdr.recipients:
-                try:
-                    data_key_raw = derive_wrapkey_from_passkey(sec, r.salt).decrypt(
-                        r.wrap_iv, r.wrapped_key, None
-                    )
-                    raise StopIteration
-                except Exception:
-                    pass
-
-        # Try passwords
-        if data_key_raw is None:
-            for pwd in used_passwords:
-                for r in hdr.recipients:
-                    try:
-                        data_key_raw = derive_wrapkey_from_password(
-                            pwd, r.salt
-                        ).decrypt(r.wrap_iv, r.wrapped_key, None)
-                        raise StopIteration
-                    except Exception:
-                        pass
+        data_key_raw = unwrap_data_key(hdr, storage_secrets, used_passwords)
 
         if data_key_raw is None:
             typer.secho(
-                f"Failed to unwrap key for {hdr.name} (no matching secret).", fg="red"
+                f"Failed to unwrap key for block #{n} (no matching secret); left as is.",
+                fg="red",
             )
-            return inner
+            return match.group(0)
 
         try:
             pt = AESGCM(data_key_raw).decrypt(hdr.data_iv, ct, None)
         except Exception as e:
-            typer.secho(f"Data decrypt failed for {hdr.name}: {e}", fg="red")
-            return inner
+            typer.secho(f"Data decrypt failed for block #{n}: {e}; left as is.", fg="red")
+            return match.group(0)
 
         res = pt.decode(encoding="utf-8")
-        print(f"[green]✓[/green] Detexcreted {stripped[:20]!r} -> {res[:20]!r}")
+        print(f"[green]✓[/green] Detexcreted block #{n} ({len(pt)} bytes)")
 
         return "{% texcret %}" + res + "{% endtexcret %}"
 

@@ -252,7 +252,6 @@
       const res = await Texcret.decrypt(data);
       if (res) {
         const pt = Texcret.dec.decode(res.buffer);
-        log("🔓 Decrypted plaintext:", pt);
         $("#pt").value = pt;
       }
     }
@@ -265,7 +264,7 @@
       secretsLoaded += 1;
       $("#authState").textContent = "" + (secretsLoaded) + " secret(s): loaded (last fake)";
       $("#authState").className = "ok";
-      log("✅ Faked secret (" + (secret.byteLength) + " bytes) " + secretB64);
+      log("✅ Faked secret (" + (secret.byteLength) + " bytes) loaded.");
     }
 
     async function doDecretex() {

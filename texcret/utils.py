@@ -1,19 +1,24 @@
 import base64
 from getpass import getpass
 import json
+import os
+import stat
 import struct
+import tempfile
 import typing as t
 from dataclasses import dataclass
 
 import typer
 from rich import print
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from .constants import (
+    STATE_DIR,
     STATE_FILE,
     MAGIC2,
     PASSKEY_INFO,
@@ -24,7 +29,28 @@ from .constants import (
 from .pinentry import call_pinentry_getpin, clear_pinentry_external_cache, PinentryError
 
 
+def _warn_if_loose(path, max_mode: int) -> None:
+    """Warn (don't fix) if path is group/other accessible beyond max_mode."""
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        return
+    if mode & ~max_mode:
+        typer.secho(
+            f"Warning: {path} has permissions {mode:o}, expected {max_mode:o} or stricter "
+            f"(run: chmod {max_mode:o} {path})",
+            fg="yellow",
+            err=True,
+        )
+
+
+def check_state_permissions() -> None:
+    _warn_if_loose(STATE_DIR, 0o700)
+    _warn_if_loose(STATE_FILE, 0o600)
+
+
 def load_full_state() -> dict:
+    check_state_permissions()
     if STATE_FILE.exists():
         return json.loads(STATE_FILE.read_text())
     return {}
@@ -37,7 +63,18 @@ def load_state(origin: str | None) -> dict:
 def save_state(origin, d: dict):
     all = load_full_state()
     all[origin] = d
-    STATE_FILE.write_text(json.dumps(all, indent=2))
+    # Atomic write: a crash never leaves a truncated secrets.json, and the file
+    # is created 0600 (mkstemp) before any content is written.
+    fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix=".secrets.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(all, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, STATE_FILE)
+    except BaseException:
+        os.unlink(tmp)
+        raise
 
 
 def ensure_state(origin):
@@ -123,23 +160,32 @@ def list_state_secrets(origin) -> str:
     return ensure_state(origin)["secrets"]
 
 
+def unwrap_data_key(
+    hdr: "ParsedHeaderV2", secrets: t.Sequence[bytes] = (), passwords: t.Sequence[str] = ()
+) -> t.Optional[bytes]:
+    """Return the data key from the first recipient any secret/password opens, else None.
+
+    Secrets are tried before passwords (cheap HKDF before slow PBKDF2), and the
+    search stops at the first success.
+    """
+    candidates = [lambda salt, s=s: derive_wrapkey_from_passkey(s, salt) for s in secrets]
+    candidates += [lambda salt, p=p: derive_wrapkey_from_password(p, salt) for p in passwords]
+    for wrapkey_for in candidates:
+        for r in hdr.recipients:
+            try:
+                return wrapkey_for(r.salt).decrypt(r.wrap_iv, r.wrapped_key, None)
+            except InvalidTag:
+                continue
+    return None
+
+
 def decrypt_with_passwords(blob: bytes, pwds: list[str]) -> bytes:
     """Decrypt with passwords"""
 
     hdr = parse_header_v2(blob)
     ct = blob[hdr.body_off :]
 
-    data_key_raw: t.Optional[bytes] = None
-
-    for pwd in pwds:
-        for r in hdr.recipients:
-            try:
-                data_key_raw = derive_wrapkey_from_password(pwd, r.salt).decrypt(
-                    r.wrap_iv, r.wrapped_key, None
-                )
-                raise StopIteration
-            except Exception:
-                pass
+    data_key_raw = unwrap_data_key(hdr, passwords=pwds)
 
     if data_key_raw is None:
         typer.secho(

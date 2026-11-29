@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 STATE_DIR = Path(os.path.expanduser("~/.config/texcrets"))
-STATE_DIR.mkdir(parents=True, exist_ok=True)
+STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)  # mode applies only when created
 STATE_FILE = STATE_DIR / "secrets.json"
 
 # ===== Formats & constants =====
