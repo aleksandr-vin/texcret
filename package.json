@@ -1,0 +1,10 @@
+{
+  "name": "texcret-tests",
+  "private": true,
+  "type": "module",
+  "description": "JS test suite for public/texcret.js (no runtime dependencies)",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test \"tests/js/**/*.test.mjs\""
+  }
+}

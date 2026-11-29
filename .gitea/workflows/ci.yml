@@ -1,0 +1,41 @@
+name: Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Lives in .gitea/ (not .github/) on purpose: GitHub is a push mirror of this repo
+# and only runs the Pages deploy. Both suites check tests/vectors/*.json, so JS and
+# Python stay byte-compatible.
+jobs:
+  tests:
+    name: Python + JS tests
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'pumpking-main' || 'pumpking-pr' }}
+    container:
+      image: node:24-bookworm
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v6
+
+      # fido2[pcsc] -> pyscard has no Linux wheel, so it builds from source
+      - name: System packages for pyscard
+        run: apt-get update && apt-get install -y --no-install-recommends swig libpcsclite-dev
+
+      - name: Python tests (pytest)
+        run: uv run --locked --python 3.12 pytest -v
+
+      - name: JS tests (node --test)
+        run: node --version && npm test
