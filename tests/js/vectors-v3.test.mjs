@@ -1,7 +1,7 @@
 // public/texcret.js against the committed v3 vectors (tests/vectors/v3.json, Python reference).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { vectorsV3, loadTexcret, useCredentials, replayCrypto, b64ToU8, u8ToB64 } from "./harness.mjs";
+import { vectorsV3, loadTexcret, useCredentials, replayCrypto, argon2Of, b64ToU8, u8ToB64 } from "./harness.mjs";
 
 const { vectors: V, negative: N } = vectorsV3;
 const SEALED = V.filter((v) => v.kind === "sealed");
@@ -25,10 +25,11 @@ for (const v of SEALED) {
     });
   }
 
-  if (!v.encoder) {
+  // Writers use Argon2id; PBKDF2 vectors (written before #4) are decrypt-only.
+  if (!v.encoder && (!v.password_kdf || argon2Of(v))) {
     test(`encrypt reproduces Python bytes exactly: ${v.id}`, async () => {
       const crypto = replayCrypto(v.random_hex);
-      const { Texcret } = loadTexcret({ crypto });
+      const { Texcret } = loadTexcret({ crypto, argon2: argon2Of(v) });
       useCredentials(Texcret, v.credentials);
       const out = await Texcret.encrypt(b64ToU8(v.plaintext_b64), v.name);
       assert.ok(out, "encrypt returned nothing");
@@ -96,7 +97,7 @@ for (const n of N) {
     else {
       assert.doesNotMatch(err, NO_KEY);
       assert.doesNotMatch(err, NO_HEADER);
-      assert.match(err, /modified|not listed|version|kind|flags|Truncated|iterations|length|recipients|PBKDF2 work|encoded data/i);
+      assert.match(err, /modified|not listed|version|kind|flags|Truncated|iterations|length|recipients|PBKDF2 work|Argon2id|encoded data/i);
     }
   });
 }
@@ -109,7 +110,7 @@ function flipped(u8, off) {
   return out;
 }
 
-for (const v of SEALED.filter((x) => x.id !== "sealed-large")) {
+for (const v of SEALED.filter((x) => !["sealed-large", "sealed-argon2-default-params"].includes(x.id))) {
   test(`flipping any header byte fails: ${v.id}`, async () => {
     const blob = b64ToU8(v.blob_b64);
     const { Texcret } = loadTexcret();

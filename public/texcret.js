@@ -7,7 +7,7 @@
 "use strict";
 
 window.Texcret = {
-  VERSION: "0.2.0",
+  VERSION: "0.3.0",
   MAGIC2: new Uint8Array([0x59, 0x4b, 0x4c, 0x42, 0x32, 0x00]), // "YKLB2\0", legacy (read-only)
   MAGIC3: new Uint8Array([0x54, 0x58, 0x43, 0x33, 0x00, 0x00]), // "TXC3\0\0", see FORMAT.md
 
@@ -35,6 +35,178 @@ window.Texcret = {
   _secretsB64: [], // loaded from largeBlob on authenticate
   _passwords: [], // loaded by loadPassword() call
   _docs: new Map(), // unlocked v3 document headers: docId hex -> { key, blockIds, header }
+
+  /* ---- Vendored libraries (public/vendor/), loaded on first use from next to this script.
+   * Pinned with Subresource Integrity: a changed file is refused by the browser.
+   * tests/js/passwords.test.mjs checks these hashes against the files. */
+  VENDOR: {
+    argon2: {
+      path: "vendor/hash-wasm-4.12.0/argon2.umd.min.js",
+      global: "hashwasm",
+      integrity: "sha384-tP0Wy54CKmng7i9EoTlPySD0hBx6Octj0VS6MfwlnUu111MPa+JLm0CCbep6XJ1W",
+      get: (g) => g && g.argon2id && g,
+    },
+    zxcvbnCore: {
+      path: "vendor/zxcvbn-ts-core-4.2.0/zxcvbn-ts.js",
+      global: "zxcvbnts",
+      integrity: "sha384-/Bct/gOHeClYXAzAH6Kzdod1PDRfleHFnhI1HNabMVxGgT+hZmZPj+M6IutBvcex",
+      get: (g) => g && g.core,
+    },
+    zxcvbnCommon: {
+      path: "vendor/zxcvbn-ts-language-common-4.1.3/zxcvbn-ts.js",
+      global: "zxcvbnts",
+      integrity: "sha384-n5wSZfoE49tPi99XOYqNHKP5DFivTXQ0y5PU3r6r8G0fmDa4vVfF796xRWeGBeqs",
+      get: (g) => g && g["language-common"],
+    },
+    zxcvbnEn: {
+      path: "vendor/zxcvbn-ts-language-en-4.1.1/zxcvbn-ts.js",
+      global: "zxcvbnts",
+      integrity: "sha384-Lnk2I6AHeqDi+LYjblWTCKHvdA3616L8NjiQdr6bm3cnCOaQxx0wCR5UwE9X72BL",
+      get: (g) => g && g["language-en"],
+    },
+    wordlist: {
+      path: "vendor/eff-large-wordlist-2016-07-18.js",
+      global: "texcretWordlist",
+      integrity: "sha384-umKX7ImgBSdH9NiEYe0Ydw0Q/8BsfnbfJF1yiwQ79rPdKJtGxMVwfvCr6MFRFeWC",
+      get: (g) => g,
+    },
+  },
+  // Where vendor/ lives; set it when texcret.js is a module or bundled (no document.currentScript).
+  vendorBase: (() => { try { return document.currentScript.src; } catch (_) { return ""; } })(),
+  _vendorLoads: {}, // name -> promise of its exports
+  _vendorQueue: Promise.resolve(), // one script at a time: they share globals
+
+  // Always the pinned file: a global some other script left on the page is never used (and is put back).
+  _vendor(name) {
+    if (!this._vendorLoads[name]) {
+      const load = this._vendorQueue.then(() => this._loadVendorScript(this.VENDOR[name]));
+      this._vendorQueue = load.catch(() => {});
+      this._vendorLoads[name] = load.catch((e) => { delete this._vendorLoads[name]; throw e; }); // retry next time
+    }
+    return this._vendorLoads[name];
+  },
+
+  _loadVendorScript(v) {
+    return new Promise((resolve, reject) => {
+      if (typeof document === "undefined" || !this.vendorBase) {
+        reject(new Error(`${v.path} is not loaded and can't be fetched here`));
+        return;
+      }
+      const had = Object.prototype.hasOwnProperty.call(window, v.global);
+      const before = had ? window[v.global] : undefined;
+      window[v.global] = undefined;
+      const finish = () => {
+        const got = v.get(window[v.global]);
+        if (had) window[v.global] = before;
+        else delete window[v.global];
+        s.remove();
+        return got;
+      };
+      const s = document.createElement("script");
+      s.src = new URL(v.path, this.vendorBase).href;
+      s.integrity = v.integrity;
+      s.crossOrigin = "anonymous";
+      s.onload = () => {
+        const got = finish();
+        got ? resolve(got) : reject(new Error(`${v.path} loaded but did not define what it should`));
+      };
+      s.onerror = () => {
+        finish();
+        reject(new Error(`Could not load ${v.path} (missing, blocked, or its hash doesn't match)`));
+      };
+      document.head.appendChild(s);
+    });
+  },
+
+  // Fetch vendored code ahead of use, so that it still works after the device goes offline.
+  // Argon2 (29 KB) is preloaded by every page; pages that encrypt also want the rest (1.8 MB).
+  async preload(names = Object.keys(this.VENDOR)) {
+    const results = await Promise.allSettled(names.map((n) => this._vendor(n)));
+    for (const r of results) if (r.status === "rejected") this.dlog("⚠️", r.reason.message);
+  },
+
+  /* ---- Password hardening (#4): strength gate at encryption time, passphrase generator */
+  MIN_PASSWORD_SCORE: 4, // zxcvbn score 0..4 (the CLI's threshold; its zxcvbn port can score slightly differently)
+  PASSPHRASE_WORDS: 6, // EFF large wordlist: 12.9 bits a word, ~77 bits
+  _zxcvbn: null,
+
+  async passwordStrength(password) {
+    if (!this._zxcvbn) {
+      const [core, common, en] = await Promise.all(
+        ["zxcvbnCore", "zxcvbnCommon", "zxcvbnEn"].map((n) => this._vendor(n))
+      );
+      this._zxcvbn = new core.ZxcvbnFactory({
+        dictionary: { ...common.dictionary, ...en.dictionary },
+        graphs: common.adjacencyGraphs,
+        translations: en.translations,
+      });
+    }
+    const r = await this._zxcvbn.check(password);
+    const fb = r.feedback || {};
+    return {
+      score: r.score,
+      ok: r.score >= this.MIN_PASSWORD_SCORE,
+      warning: fb.warning || "",
+      suggestions: fb.suggestions || [],
+    };
+  },
+
+  describeStrength(s) {
+    const parts = [`strength ${s.score}/4 (needs ${this.MIN_PASSWORD_SCORE})`];
+    if (s.warning) parts.push(s.warning);
+    parts.push(...s.suggestions);
+    return parts.map((p) => p.replace(/\.$/, "")).join(". ") + ".";
+  },
+
+  async genPassphrase(words = this.PASSPHRASE_WORDS, separator = "-") {
+    const wl = await this._vendor("wordlist");
+    if (wl.length !== 7776 || new Set(wl).size !== 7776) throw new Error("Corrupt wordlist");
+    const limit = Math.floor(2 ** 32 / wl.length) * wl.length; // reject the tail: no modulo bias
+    const out = [];
+    while (out.length < words) {
+      const [x] = crypto.getRandomValues(new Uint32Array(1));
+      if (x < limit) out.push(wl[x % wl.length]);
+    }
+    return out.join(separator);
+  },
+
+  // Strength feedback and the passphrase button, shared by the pages. Elements: inputs
+  // `password` and `confirm`, a `button`, and `output` for the feedback text.
+  wirePasswordUi({ password, confirm, button, output }) {
+    let timer;
+    const show = async () => {
+      const pass = password.value;
+      if (!pass) { output.textContent = ""; return; }
+      try {
+        const s = await this.passwordStrength(pass);
+        if (password.value !== pass) return; // typed on meanwhile
+        output.textContent = (s.ok ? "✅ Strong enough to encrypt with: " : "⚠️ Too weak to encrypt with (decrypting is fine): ")
+          + this.describeStrength(s);
+      } catch (e) {
+        output.textContent = "(strength check unavailable: " + e.message + ")";
+      }
+    };
+    password.oninput = () => {
+      password.type = "password"; // hide again what the button showed
+      clearTimeout(timer);
+      timer = setTimeout(show, 250);
+    };
+    button.onclick = async () => {
+      try {
+        const phrase = await this.genPassphrase();
+        password.type = "text"; // shown, so it can be written down
+        password.value = confirm.value = phrase;
+        await show();
+      } catch (e) {
+        output.textContent = "❌ No passphrase: " + e.message;
+      }
+    };
+  },
+
+  clearPasswords() {
+    this._passwords = [];
+    this.log("🔐 Passwords removed.");
+  },
 
   // Default RP/user (can be overridden via setters)
   rp: null, // { id: location.hostname, name: "Tex(t Se)cret Amnesiac" },
@@ -151,7 +323,7 @@ window.Texcret = {
       onError && onError("❌ Password needs to be at least 8 characters.");
       return;
     }
-    this._passwords.push(password);
+    if (!this._passwords.includes(password)) this._passwords.push(password);
     onOk && onOk();
     this.log("✅ Password loaded.");
   },
@@ -180,6 +352,24 @@ window.Texcret = {
       false,
       ["encrypt", "decrypt"]
     );
+  },
+
+  // Argon2id v1.3, 32-byte output (FORMAT.md, KDF 0x02); { memoryKib, iterations, parallelism }.
+  async deriveKeyFromArgon2(passphrase, salt, a) {
+    const hw = await this._vendor("argon2");
+    const raw = await hw.argon2id({
+      password: this.enc.encode(passphrase), salt, parallelism: a.parallelism, iterations: a.iterations,
+      memorySize: a.memoryKib, hashLength: 32, outputType: "binary",
+    });
+    const key = await crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+    raw.fill(0);
+    return key;
+  },
+
+  _passwordWrapKey(password, salt, r) {
+    return r.argon2
+      ? this.deriveKeyFromArgon2(password, salt, r.argon2)
+      : this.deriveKeyFromPass(password, salt, r.iterations);
   },
 
   /* ===== Key derivation (HKDF-SHA256) from largeBlob secret ===== */
@@ -267,10 +457,13 @@ window.Texcret = {
    */
   V3: {
     SEALED: 1, DOC_HEADER: 2, DOC_BLOCK: 3,
-    R_SECRET: 0, R_PASSWORD: 1, KDF_PBKDF2: 1,
-    PBKDF2_ITERATIONS: 200_000, PBKDF2_MAX_ITERATIONS: 10_000_000,
+    R_SECRET: 0, R_PASSWORD: 1, KDF_PBKDF2: 1, KDF_ARGON2ID: 2,
+    PBKDF2_MAX_ITERATIONS: 10_000_000, // PBKDF2 is read-only: writers use Argon2id
+    ARGON2: { memoryKib: 64 * 1024, iterations: 3, parallelism: 1 }, // what encrypt() writes
     // denial-of-service limits (same as texcret/v3.py)
     MAX_RECIPIENTS: 256, MAX_PBKDF2_WORK: 20_000_000,
+    ARGON2_MAX_MEMORY_KIB: 256 * 1024, ARGON2_MAX_ITERATIONS: 16, ARGON2_MAX_PARALLELISM: 8,
+    MAX_ARGON2_WORK: 32 * 64 * 1024 * 3, // sum of memory KiB x iterations: 32 recipients at the default cost
     INFO_HEADER_MAC: "texcret/v3/header-mac",
     INFO_BLOCK_KEY: "texcret/v3/block-key",
     NO_KEY: "None of the provided secrets (and password) could unwrap the data key.",
@@ -322,13 +515,28 @@ window.Texcret = {
           if (len !== 16 + 12 + 48) throw new Error("Bad largeBlob recipient length");
         } else if (type === V.R_PASSWORD) {
           if (len < 1) throw new Error("Bad password recipient length");
-          if (body[0] !== V.KDF_PBKDF2) { out.push(r); continue; } // unknown KDF: skip
-          if (len !== 1 + 4 + 16 + 12 + 48) throw new Error("Bad password recipient length");
-          r.iterations = u32(body.slice(1, 5));
-          if (r.iterations < 1 || r.iterations > V.PBKDF2_MAX_ITERATIONS) {
-            throw new Error(`PBKDF2 iterations ${r.iterations} out of range`);
-          }
-          b = 5;
+          if (body[0] === V.KDF_PBKDF2) {
+            if (len !== 1 + 4 + 76) throw new Error("Bad password recipient length");
+            r.iterations = u32(body.slice(1, 5));
+            if (r.iterations < 1 || r.iterations > V.PBKDF2_MAX_ITERATIONS) {
+              throw new Error(`PBKDF2 iterations ${r.iterations} out of range`);
+            }
+            b = 5;
+          } else if (body[0] === V.KDF_ARGON2ID) {
+            if (len !== 1 + 9 + 76) throw new Error("Bad password recipient length");
+            const a = { memoryKib: u32(body.slice(1, 5)), iterations: u32(body.slice(5, 9)), parallelism: body[9] };
+            if (a.parallelism < 1 || a.parallelism > V.ARGON2_MAX_PARALLELISM) {
+              throw new Error(`Argon2id parallelism ${a.parallelism} out of range`);
+            }
+            if (a.memoryKib < 8 * a.parallelism || a.memoryKib > V.ARGON2_MAX_MEMORY_KIB) {
+              throw new Error(`Argon2id memory ${a.memoryKib} KiB out of range`);
+            }
+            if (a.iterations < 1 || a.iterations > V.ARGON2_MAX_ITERATIONS) {
+              throw new Error(`Argon2id iterations ${a.iterations} out of range`);
+            }
+            r.argon2 = a;
+            b = 10;
+          } else { out.push(r); continue; } // unknown KDF: skip
         } else { out.push(r); continue; } // unknown type: skip
         r.salt = body.slice(b, b + 16);
         r.wrapIv = body.slice(b + 16, b + 28);
@@ -338,6 +546,9 @@ window.Texcret = {
       }
       if (out.reduce((n, x) => n + (x.iterations || 0), 0) > V.MAX_PBKDF2_WORK) {
         throw new Error("Password recipients need too much PBKDF2 work");
+      }
+      if (out.reduce((n, x) => n + (x.argon2 ? x.argon2.memoryKib * x.argon2.iterations : 0), 0) > V.MAX_ARGON2_WORK) {
+        throw new Error("Password recipients need too much Argon2id work");
       }
       return out;
     };
@@ -367,42 +578,65 @@ window.Texcret = {
   _credentials() {
     const V = this.V3;
     return [
-      ...this._secretsB64.map((s) => [V.R_SECRET, s]),
-      ...this._passwords.map((p) => [V.R_PASSWORD, p]),
+      ...[...new Set(this._secretsB64)].map((s) => [V.R_SECRET, s]),
+      ...[...new Set(this._passwords)].map((p) => [V.R_PASSWORD, p]),
     ];
   },
 
+  // Never write what readers refuse to open: throws before any KDF work.
+  _checkCredentials(creds) {
+    const V = this.V3, a = V.ARGON2;
+    const passwords = creds.filter(([type]) => type === V.R_PASSWORD).map(([, p]) => p);
+    if (creds.length > V.MAX_RECIPIENTS) throw new Error(`at most ${V.MAX_RECIPIENTS} recipients`);
+    if (passwords.includes("")) throw new Error("a password is empty");
+    const work = a.memoryKib * a.iterations;
+    if (passwords.length * work > V.MAX_ARGON2_WORK) {
+      throw new Error(`too many passwords (${passwords.length}): at most ${Math.floor(V.MAX_ARGON2_WORK / work)}`);
+    }
+  },
+
   // Wrap keyRaw for every secret, then every password: count (2) | records.
-  async wrapRecipientsV3(keyRaw, pfx, context) {
+  async wrapRecipientsV3(keyRaw, pfx, context, creds) {
     const V = this.V3;
-    const creds = this._credentials();
     const parts = [this.be16(creds.length)];
     for (const [i, [type, cred]] of creds.entries()) {
       const salt = this.randBytes(16);
       const wrapIv = this.randBytes(12);
       const wrapKey = type === V.R_SECRET
         ? await this.deriveAesKey(this.ubuf(cred), salt)
-        : await this.deriveKeyFromPass(cred, salt, V.PBKDF2_ITERATIONS);
+        : await this.deriveKeyFromArgon2(cred, salt, V.ARGON2);
       const wrapped = new Uint8Array(await crypto.subtle.encrypt(
         { name: "AES-GCM", iv: wrapIv, additionalData: this.wrapAadV3(pfx, context, i, type) }, wrapKey, keyRaw
       ));
       const body = type === V.R_SECRET
         ? this.concat(salt, wrapIv, wrapped)
-        : this.concat(new Uint8Array([V.KDF_PBKDF2]), this.be32(V.PBKDF2_ITERATIONS), salt, wrapIv, wrapped);
+        : this.concat(
+          new Uint8Array([V.KDF_ARGON2ID]), this.be32(V.ARGON2.memoryKib), this.be32(V.ARGON2.iterations),
+          new Uint8Array([V.ARGON2.parallelism]), salt, wrapIv, wrapped
+        );
       parts.push(new Uint8Array([type]), this.be16(body.length), body);
     }
     return this.concat(...parts);
   },
 
   // Raw key from the first recipient any secret/password opens (secrets first), else null.
+  // A recipient whose KDF can't run (library blocked, out of memory) doesn't stop the others
+  // from being tried; if nothing else opens, that failure is thrown.
   async unwrapKeyV3(recipients, pfx, context) {
     const V = this.V3;
+    let failed = null;
     for (const [type, cred] of this._credentials()) {
       for (const [i, r] of recipients.entries()) {
         if (!r.supported || r.type !== type) continue;
-        const wrapKey = type === V.R_SECRET
-          ? await this.deriveAesKey(this.ubuf(cred), r.salt)
-          : await this.deriveKeyFromPass(cred, r.salt, r.iterations);
+        let wrapKey;
+        try {
+          wrapKey = type === V.R_SECRET
+            ? await this.deriveAesKey(this.ubuf(cred), r.salt)
+            : await this._passwordWrapKey(cred, r.salt, r);
+        } catch (e) {
+          failed = e;
+          continue;
+        }
         try {
           const raw = new Uint8Array(await crypto.subtle.decrypt(
             { name: "AES-GCM", iv: r.wrapIv, additionalData: this.wrapAadV3(pfx, context, i, type) },
@@ -417,6 +651,7 @@ window.Texcret = {
         }
       }
     }
+    if (failed) throw new Error(`A recipient could not be tried: ${failed.message}`);
     return null;
   },
 
@@ -493,6 +728,18 @@ window.Texcret = {
       return;
     }
     try {
+      // strength gate: only when encrypting (decrypting old content never checks)
+      const creds = this._credentials(); // one snapshot: what is checked is what is written
+      this._checkCredentials(creds);
+      const passwords = creds.filter(([type]) => type === this.V3.R_PASSWORD).map(([, p]) => p);
+      for (const [i, password] of passwords.entries()) {
+        const s = await this.passwordStrength(password);
+        if (!s.ok) {
+          this.log(`❌ Refusing to encrypt: password #${i + 1} is too weak: ${this.describeStrength(s)}`,
+            "Try a generated passphrase.");
+          return;
+        }
+      }
       // fresh AES-GCM-256 data key, wrapped for every secret and password
       const dataKey = await crypto.subtle.generateKey(
         { name: "AES-GCM", length: 256 },
@@ -505,7 +752,7 @@ window.Texcret = {
       const nameUtf8 = this.enc.encode(name);
       const header = this.concat(
         pfx, dataIv, this.be16(nameUtf8.length), nameUtf8,
-        await this.wrapRecipientsV3(dataKeyRaw, pfx, dataIv)
+        await this.wrapRecipientsV3(dataKeyRaw, pfx, dataIv, creds)
       );
       dataKeyRaw.fill(0);
 
@@ -516,7 +763,7 @@ window.Texcret = {
       const out = this.concat(header, ct);
 
       this.log("🔒 Encrypted with a fresh data key and wrapped for",
-        this._secretsB64.length + this._passwords.length, "recipient(s).");
+        creds.length, "recipient(s).");
       this.dlog("iv (data):", this.b64(dataIv.buffer));
       this.dlog("name:", name);
       return out;
@@ -817,3 +1064,6 @@ window.Texcret = {
     });
   }
 };
+
+// The page may go offline before a password is entered (README): have Argon2 ready.
+if (window.Texcret.vendorBase) window.Texcret.preload(["argon2"]);

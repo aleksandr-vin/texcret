@@ -5,3 +5,4 @@
 *.texcreted
 *.egg-info
 build/
+.omc/

@@ -1,5 +1,6 @@
 import itertools
 import typing as t
+from functools import lru_cache
 from pathlib import Path
 import re
 
@@ -7,7 +8,7 @@ import typer
 from rich import print
 from rich.progress import track
 
-from texcret import blocks, v3
+from texcret import blocks, passwords, v3
 from texcret.utils import prep_secrets, has_blocks
 from texcret.constants import TEXCRET_BLOCK_RE
 
@@ -19,6 +20,7 @@ def process_texcret_blocks(
     used_passwords,
     pretty: bool,
     per_block: bool = False,
+    check_passwords: t.Callable[[], None] = lambda: None,
 ):
     """Encrypt the content inside
 
@@ -32,6 +34,9 @@ def process_texcret_blocks(
     an existing header in the file is reused (it must open with the loaded
     secrets/passwords), otherwise a new one is placed before the first block.
     With per_block, every block is a self-contained sealed blob.
+
+    check_passwords runs before the passwords become recipients (a new header or
+    sealed blobs), not when an existing header is reused; it raises to stop.
     """
 
     text = in_path.read_text(encoding="utf-8")
@@ -61,8 +66,18 @@ def process_texcret_blocks(
                     "detexcret it and texcret it again.",
                     fg="yellow",
                 )
+            if any(isinstance(r.kdf, v3.Pbkdf2) for r in old_header.obj.recipients):
+                typer.secho(
+                    f"WARNING: {in_path}'s document header has a PBKDF2 password recipient from before Argon2id. "
+                    "New blocks are only as safe as that password, and its strength can't be checked here. "
+                    "To re-wrap it, detexcret the file and texcret it again.",
+                    fg="red",
+                )
         else:
+            check_passwords()
             doc = v3.Doc.new(storage_secrets, used_passwords)
+    else:
+        check_passwords()
     new_ids = set()
 
     def repl(match: re.Match):
@@ -130,6 +145,12 @@ def texcret(
         "--per-block/--per-document",
         help="Make every block self-contained instead of sharing one document header",
     ),
+    allow_weak_password: bool = typer.Option(
+        False, "--allow-weak-password", help="Encrypt even for passwords that fail the strength (or --hibp) check; loud warning"
+    ),
+    hibp: bool = typer.Option(
+        False, "--hibp", help="Also refuse passwords found in Have I Been Pwned (sends a 5-hex-digit SHA-1 prefix)"
+    ),
 ):
     """Texcretize files."""
 
@@ -155,6 +176,13 @@ def texcret(
         reset_external_cache=reset_external_cache,
     )
 
+    @lru_cache(maxsize=1)  # once per run, and only if some file needs new recipients
+    def check_passwords():
+        if used_passwords and not passwords.gate(
+            used_passwords, allow_weak=allow_weak_password, hibp=hibp, echo=lambda m: typer.secho(m, fg="red")
+        ):
+            raise typer.Exit(12)
+
     for p in track(action_paths, description="Texcreting"):
         if in_file:
             dst = p
@@ -163,7 +191,8 @@ def texcret(
             dst = (out_dir or p.parent) / (p.name + ".texcreted")
         try:
             process_texcret_blocks(
-                p, dst, storage_secrets, used_passwords, pretty=pretty, per_block=per_block
+                p, dst, storage_secrets, used_passwords, pretty=pretty, per_block=per_block,
+                check_passwords=check_passwords,
             )
         except ValueError as e:
             typer.secho(f"Skipped {p}: {e}", fg="red")

@@ -6,7 +6,7 @@ import os
 
 import pytest
 
-from conftest import ROOT, VECTORS_DIR
+from conftest import ROOT, VECTORS_DIR, kdf_of
 from texcret import blocks, v3
 from texcret.commands.detexcret import process_texcreted_blocks
 from texcret.commands.texcret import process_texcret_blocks
@@ -147,8 +147,13 @@ def split_creds(v):
     return secrets, passwords
 
 
+def use_vector_kdf(monkeypatch, v):
+    monkeypatch.setattr(v3, "password_kdf", kdf_of(v))
+
+
 def test_cli_texcret_document_matches_vector_bytes(tmp_path, monkeypatch):
-    v = next(v for v in V3["vectors"] if v["id"] == "doc-3-blocks")
+    v = next(v for v in V3["vectors"] if v["id"] == "doc-argon2")
+    use_vector_kdf(monkeypatch, v)
     src, dst = tmp_path / "in.md", tmp_path / "out.md"
     src.write_text(
         "# Title\n"
@@ -165,7 +170,8 @@ def test_cli_texcret_document_matches_vector_bytes(tmp_path, monkeypatch):
 
 
 def test_cli_texcret_per_block_matches_vector_bytes(tmp_path, monkeypatch):
-    v = next(v for v in V3["vectors"] if v["id"] == "sealed-mixed-4-recipients")
+    v = next(v for v in V3["vectors"] if v["id"] == "sealed-argon2-mixed")
+    use_vector_kdf(monkeypatch, v)
     src, dst = tmp_path / "in.md", tmp_path / "out.md"
     src.write_text("{% texcret %}" + base64.b64decode(v["plaintext_b64"]).decode() + "{% endtexcret %}")
     left = replay_urandom(monkeypatch, v)
@@ -181,7 +187,8 @@ def test_cli_encrypt_file_matches_vector_bytes(tmp_path, monkeypatch):
     # texcret.commands re-exports a function named `encrypt` that shadows the submodule
     enc_cmd = importlib.import_module("texcret.commands.encrypt")
 
-    v = next(v for v in V3["vectors"] if v["id"] == "sealed-large")
+    v = next(v for v in V3["vectors"] if v["id"] == "sealed-argon2-password")
+    use_vector_kdf(monkeypatch, v)
     src = tmp_path / v["name"]
     src.write_bytes(base64.b64decode(v["plaintext_b64"]))
     monkeypatch.setattr(enc_cmd, "prep_secrets", lambda *a, **k: split_creds(v))
@@ -195,6 +202,8 @@ def test_cli_encrypt_file_matches_vector_bytes(tmp_path, monkeypatch):
         force_secrets=True,
         allow_external_password_cache=False,
         reset_external_cache=False,
+        allow_weak_password=False,
+        hibp=False,
     )
     assert left == []
     out = (tmp_path / "out" / (v["name"] + ".enc")).read_bytes()

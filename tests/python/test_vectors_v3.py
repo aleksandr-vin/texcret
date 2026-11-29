@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from conftest import ROOT, VECTORS_DIR
+from conftest import ROOT, VECTORS_DIR, kdf_of
 from texcret import v3
 from texcret.utils import open_blob
 
@@ -60,7 +60,8 @@ def test_sealed_opens_with_every_credential(v):
 @pytest.mark.parametrize("v", [v for v in SEALED if "encoder" not in v], ids=ids([v for v in SEALED if "encoder" not in v]))
 def test_seal_reproduces_vector_bytes(v):
     rand, left = replay(v)
-    assert v3.seal(b64d(v["plaintext_b64"]), v["name"], *split(v["credentials"]), rand) == b64d(v["blob_b64"])
+    blob = v3.seal(b64d(v["plaintext_b64"]), v["name"], *split(v["credentials"]), rand, kdf_of(v))
+    assert blob == b64d(v["blob_b64"])
     assert left == []
 
 
@@ -78,7 +79,7 @@ def test_document_opens_with_every_credential(v):
 @pytest.mark.parametrize("v", DOCS, ids=ids(DOCS))
 def test_document_reproduces_vector_bytes(v):
     rand, left = replay(v)
-    doc = v3.Doc.new(*split(v["credentials"]), rand)
+    doc = v3.Doc.new(*split(v["credentials"]), rand, kdf_of(v))
     blocks = [doc.seal_block(b64d(b["plaintext_b64"]), rand) for b in v["blocks"]]
     assert left == []
     assert [b64d(b["blob_b64"]) for b in v["blocks"]] == [blob for _, blob in blocks]
@@ -128,7 +129,11 @@ def unlock(blob, secrets, passwords):
     return v3.unlock_doc(hdr, secrets, passwords) if isinstance(hdr, v3.DocHeader) else None
 
 
-@pytest.mark.parametrize("v", SEALED, ids=ids(SEALED))
+# (the 64 MiB vector would make this loop slow; the cheap Argon2id ones take the same path)
+FLIPPED = [v for v in SEALED if v["id"] != "sealed-argon2-default-params"]
+
+
+@pytest.mark.parametrize("v", FLIPPED, ids=ids(FLIPPED))
 def test_flipping_any_sealed_header_byte_fails(v):
     blob = b64d(v["blob_b64"])
     header_len = len(v3.parse(blob).header)
@@ -168,6 +173,20 @@ def test_document_blocks_dont_open_alone():
         open_blob(b64d(v["blocks"][0]["blob_b64"]), *split(v["credentials"]))
     with pytest.raises(v3.FormatError):
         open_blob(b64d(v["header_b64"]), *split(v["credentials"]))
+
+
+def test_old_vectors_are_pbkdf2_and_new_ones_argon2id():
+    kdfs = {v["id"]: v.get("password_kdf", {}).get("kdf") for v in V3["vectors"]}
+    assert kdfs["sealed-password"] == kdfs["doc-3-blocks"] == "pbkdf2"
+    assert kdfs["sealed-argon2-password"] == kdfs["doc-argon2"] == "argon2id"
+    default = next(v for v in V3["vectors"] if v["id"] == "sealed-argon2-default-params")
+    assert kdf_of(default) == v3.ARGON2_DEFAULT == v3.Argon2id(64 * 1024, 3, 1)
+
+
+def test_writers_default_to_argon2id(monkeypatch):
+    monkeypatch.setattr(v3, "password_kdf", v3.ARGON2_DEFAULT)
+    (rec,) = v3.parse(v3.seal(b"x", "---", [], ["a password"])).recipients
+    assert rec.kdf == v3.Argon2id(65536, 3, 1)
 
 
 def test_v3_magic_base64_prefix():
