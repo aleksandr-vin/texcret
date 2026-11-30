@@ -44,16 +44,36 @@ recipient = type (1) | len (2) | body (len)
 
 Password KDFs:
 
-| kdf  | params                | wrap key                                                     |
-|------|-----------------------|--------------------------------------------------------------|
-| 0x01 | `iterations (4)`      | PBKDF2-HMAC-SHA256(password UTF-8, salt, iterations, 32)     |
-| 0x02 | reserved: Argon2id (#4) |                                                            |
+| kdf  | params                                              | wrap key                                                  |
+|------|-----------------------------------------------------|-----------------------------------------------------------|
+| 0x01 | `iterations (4)`                                    | PBKDF2-HMAC-SHA256(password UTF-8, salt, iterations, 32)  |
+| 0x02 | `memoryKiB (4) \| iterations (4) \| parallelism (1)` | Argon2id v1.3(password UTF-8, salt, m, t, p), 32 bytes    |
 
-Record sizes: largeBlob body 76 bytes, PBKDF2 password body 81 bytes.
+Argon2id is RFC 9106 Argon2id, version 0x13, with no secret key and no associated data. Writers
+(the CLI and the browser) use Argon2id with `m = 65536` (64 MiB), `t = 3`, `p = 1`. PBKDF2 (0x01) is
+read-only: blobs written before Argon2id still open and no new recipient is created with it. (Adding
+blocks to a document keeps its header's recipients, so a PBKDF2 recipient stays until the file is
+detexcreted and texcreted again; `texcret texcret` warns.)
 
-Denial-of-service limits (readers reject the object): more than 256 recipients, a PBKDF2 iteration
-count outside 1..10,000,000, or more than 20,000,000 PBKDF2 iterations summed over an object's
-password recipients. Writers refuse to write an object with no recipients.
+Record sizes: largeBlob body 76 bytes, PBKDF2 password body 81 bytes, Argon2id password body 86
+bytes.
+
+Denial-of-service limits (readers reject the object):
+
+- more than 256 recipients;
+- PBKDF2: an iteration count outside 1..10,000,000, or more than 20,000,000 iterations summed over
+  the object's PBKDF2 recipients;
+- Argon2id: parallelism outside 1..8, memory outside `8 × parallelism`..262,144 KiB (256 MiB),
+  iterations outside 1..16, or more than 6,291,456 (memory KiB × iterations) summed over the
+  object's Argon2id recipients (32 recipients at the default cost).
+
+The limits are per object; a page or file with many objects can still be slow to open.
+
+Writers drop duplicate credentials and refuse to write an object with no recipients, with an empty
+password, or over any of these limits (at the default cost: at most 32 passwords).
+
+A password recipient whose KDF fails (out of memory, library unavailable) is skipped like one that
+doesn't match. If nothing else opens the object, readers report that failure.
 
 largeBlob wrap key: `HKDF(ikm = secret, salt, info = "YK-largeBlob-text", 32)`.
 
@@ -72,7 +92,10 @@ header). Moving a wrap to another position, retyping it or moving it to another 
 fail to open.
 
 Writers list largeBlob secrets first, then passwords; readers try secrets before passwords
-(HKDF is cheap, PBKDF2 is slow) and stop at the first recipient that opens.
+(HKDF is cheap, password KDFs are slow) and stop at the first recipient that opens.
+
+The KDF parameters are not in `wrapAAD`, but they are covered by the object's own authentication
+(the sealed AAD or the document header tag), and changing them gives a different wrap key.
 
 ### Sealed (kind 0x01)
 

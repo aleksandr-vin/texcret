@@ -4,6 +4,7 @@ from .encrypt import encrypt
 from .decrypt import decrypt
 from .texcret import texcret
 from .detexcret import detexcret
+from .gen_passphrase import gen_passphrase
 
 __all__ = [
     list_secrets,
@@ -12,4 +13,5 @@ __all__ = [
     decrypt,
     texcret,
     detexcret,
+    gen_passphrase,
 ]

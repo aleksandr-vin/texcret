@@ -270,13 +270,13 @@ def prep_secrets(
         base64.decodebytes(s.encode(encoding="utf-8"))
         for s in storage.get("secretsB64", [])
     ]
-    storage_secrets = list(set(storage_secrets))
+    storage_secrets = list(dict.fromkeys(storage_secrets))
     used_passwords = storage.get("passwords", [])
 
     if use_arg_passwords:
-        used_passwords = list(set(used_passwords + pwds))
+        used_passwords = list(dict.fromkeys(used_passwords + pwds))
     else:
-        used_passwords = list(set([p for p in used_passwords if p not in pwds]))
+        used_passwords = list(dict.fromkeys(p for p in used_passwords if p not in pwds))
 
     return (storage_secrets, used_passwords)
 

@@ -79,6 +79,11 @@
     <label for="confirm">Confirm:</label>
     <input name="confirm" id="confirm" type="password" value="" />
   </p>
+  <p>
+    <button id="gen-pass" type="button">Generate passphrase</button>
+    <button id="forget-pass" type="button">Forget passwords</button>
+    <span id="pass-strength" class="muted"></span>
+  </p>
 </div>
 
 <p><span id="authState" class="muted">(secret not loaded)</span></p>
@@ -190,7 +195,7 @@
         return;
       }
       await Texcret.loadPassword(pass, onOk = () => {
-        secretsLoaded += 1;
+        secretsLoaded = Texcret._secretsB64.length + Texcret._passwords.length;
         $("#authState").textContent = "" + (secretsLoaded) + " secret(s): loaded (last is password)";
         $("#authState").className = "ok";
       }, onError = (msg) => {
@@ -255,6 +260,18 @@
     $('#register').onclick = doRegister;
     $('#authenticate').onclick = doAuthenticate;
     $('#pass-to-secret').onclick = doLoadPassword;
+
+    Texcret.wirePasswordUi({
+      password: $("#password"), confirm: $("#confirm"), button: $("#gen-pass"), output: $("#pass-strength"),
+    });
+    $("#forget-pass").onclick = () => {
+      Texcret.clearPasswords();
+      $("#password").value = $("#confirm").value = $("#pass-strength").textContent = "";
+      secretsLoaded = Texcret._secretsB64.length;
+      $("#authState").textContent = secretsLoaded ? secretsLoaded + " secret(s): loaded" : "(secret not loaded)";
+      $("#authState").className = secretsLoaded ? "ok" : "muted";
+    };
+    Texcret.preload(); // encrypting should work offline too
     $('#fake').onclick = doFake;
     $('#shuffle').onclick = () => {
       shuffle(Texcret._secretsB64);

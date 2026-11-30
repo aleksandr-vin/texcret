@@ -7,6 +7,23 @@ import { fileURLToPath } from "node:url";
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const SRC = readFileSync(`${ROOT}public/texcret.js`, "utf8");
 
+const VENDOR_DIR = `${ROOT}public/vendor/`;
+
+/** Run one vendored file the way its <script> tag would; returns what it hands to the element. */
+export function runVendorFile(path, globals = {}) {
+  const currentScript = {};
+  const env = { document: { currentScript }, ...globals };
+  new Function(...Object.keys(env), readVendorFile(path).toString())(...Object.values(env));
+  return currentScript.texcretExports;
+}
+const exportsOf = new Map();
+/** Same, by published path ("vendor/..."), run once and shared. */
+export function vendorExports(path) {
+  if (!exportsOf.has(path)) exportsOf.set(path, runVendorFile(path.replace(/^vendor\//, "")));
+  return exportsOf.get(path);
+}
+export const readVendorFile = (path) => readFileSync(VENDOR_DIR + path);
+
 export const vectors = JSON.parse(readFileSync(`${ROOT}tests/vectors/v2.json`, "utf8"));
 
 export const b64ToU8 = (s) => Uint8Array.from(Buffer.from(s, "base64"));
@@ -17,15 +34,25 @@ export const u8ToB64 = (u8) => Buffer.from(u8).toString("base64");
  * @param {object} [opts]
  * @param {Crypto} [opts.crypto]  replacement for globalThis.crypto
  * @param {object} [opts.globals] extra browser globals (navigator, document, location, setTimeout, ...)
+ * @param {boolean} [opts.withVendor] pre-load public/vendor/ (as if its scripts were already on the page)
+ * @param {object} [opts.argon2] Argon2id parameters encrypt() writes (default: cheap test parameters)
  * @returns {{ Texcret: any, logs: string[] }}
  */
-export function loadTexcret({ crypto = globalThis.crypto, globals = {} } = {}) {
+export const ARGON2_TEST = { memoryKib: 1024, iterations: 1, parallelism: 1 };
+
+export function loadTexcret({ crypto = globalThis.crypto, globals = {}, withVendor = true, argon2 = ARGON2_TEST } = {}) {
   const window = {};
   const logs = [];
   const console = { log: (...a) => logs.push(a.join(" ")), error: () => {} };
   const env = { window, crypto, console, ...globals };
   new Function(...Object.keys(env), SRC)(...Object.values(env));
-  return { Texcret: window.Texcret, logs };
+  if (withVendor) {
+    for (const [name, v] of Object.entries(window.Texcret.VENDOR)) {
+      window.Texcret._vendorLoads[name] = { promise: Promise.resolve(v.get(vendorExports(v.path))) };
+    }
+  }
+  if (argon2) window.Texcret.V3.ARGON2 = { ...argon2 };
+  return { Texcret: window.Texcret, logs, window };
 }
 
 /** Load credentials from a vector recipient entry into a Texcret instance. */
@@ -39,6 +66,14 @@ export const vectorsV3 = JSON.parse(readFileSync(`${ROOT}tests/vectors/v3.json`,
 /** Credentials (v3 vector `credentials` / negative `use`) into a Texcret instance. */
 export function useCredentials(T, creds) {
   for (const c of creds) useCredential(T, c);
+}
+
+/** A vector's `password_kdf` as Texcret.V3.ARGON2 (null for PBKDF2 / no passwords). */
+export function argon2Of(v) {
+  const k = v.password_kdf;
+  return k && k.kdf === "argon2id"
+    ? { memoryKib: k.memory_kib, iterations: k.iterations, parallelism: k.parallelism }
+    : null;
 }
 
 /**

@@ -22,3 +22,23 @@ sys.path.insert(0, str(VECTORS_DIR))
 @pytest.fixture(scope="session")
 def v2():
     return json.loads((VECTORS_DIR / "v2.json").read_text(encoding="utf-8"))
+
+
+@pytest.fixture(autouse=True)
+def fast_argon2(monkeypatch):
+    """Writers default to Argon2id at 64 MiB x 3; tests that don't check bytes use cheap params."""
+    from texcret import v3
+
+    monkeypatch.setattr(v3, "password_kdf", v3.Argon2id(memory_kib=1024, iterations=1, parallelism=1))
+
+
+def kdf_of(v):
+    """The password KDF a vector was written with (tests/vectors/v3.json `password_kdf`)."""
+    from texcret import v3
+
+    k = v.get("password_kdf")
+    if k is None:
+        return None
+    if k["kdf"] == "pbkdf2":
+        return v3.Pbkdf2(k["iterations"])
+    return v3.Argon2id(k["memory_kib"], k["iterations"], k["parallelism"])

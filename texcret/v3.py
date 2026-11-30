@@ -7,6 +7,9 @@ import struct
 import typing as t
 from dataclasses import dataclass, field
 
+from argon2.exceptions import HashingError
+from argon2.low_level import Type as Argon2Type
+from argon2.low_level import hash_secret_raw
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -20,12 +23,16 @@ KIND_SEALED, KIND_DOC_HEADER, KIND_DOC_BLOCK = 0x01, 0x02, 0x03
 KINDS = (KIND_SEALED, KIND_DOC_HEADER, KIND_DOC_BLOCK)
 
 R_SECRET, R_PASSWORD = 0x00, 0x01
-KDF_PBKDF2 = 0x01
-PBKDF2_ITERATIONS = 200_000  # raised / replaced by Argon2id in #4
+KDF_PBKDF2, KDF_ARGON2ID = 0x01, 0x02
+PBKDF2_ITERATIONS = 200_000  # legacy: readers only (and the test-vector generator)
 PBKDF2_MAX_ITERATIONS = 10_000_000
-# Denial-of-service limits for readers (a hostile file could otherwise ask for hours of PBKDF2):
+# Denial-of-service limits for readers (a hostile file could otherwise ask for hours of KDF work):
 MAX_RECIPIENTS = 256
-MAX_PBKDF2_WORK = 20_000_000  # sum of iterations over an object's password recipients
+MAX_PBKDF2_WORK = 20_000_000  # sum of iterations over an object's PBKDF2 recipients
+ARGON2_MAX_MEMORY_KIB = 256 * 1024
+ARGON2_MAX_ITERATIONS = 16
+ARGON2_MAX_PARALLELISM = 8
+MAX_ARGON2_WORK = 32 * 64 * 1024 * 3  # 32 recipients at the default cost; sum of memory KiB x iterations over an object's Argon2id recipients
 
 PREFIX_LEN = len(MAGIC3) + 3
 ID_LEN, KEY_LEN, IV_LEN, SALT_LEN, TAG_LEN = 16, 32, 12, 16, 32
@@ -39,6 +46,44 @@ Rand = t.Callable[[int], bytes]
 
 class FormatError(ValueError):
     """Malformed, truncated, tampered or unsupported v3 data."""
+
+
+class KdfError(FormatError):
+    """Nothing opened, and some recipient could not even be tried (its KDF failed)."""
+
+
+@dataclass(frozen=True)
+class Argon2id:
+    """Argon2id (v1.3) parameters of a password recipient; 32-byte output, no secret or AD."""
+
+    memory_kib: int = 64 * 1024
+    iterations: int = 3
+    parallelism: int = 1
+
+    def check(self) -> None:
+        if not 1 <= self.parallelism <= ARGON2_MAX_PARALLELISM:
+            raise FormatError(f"Argon2id parallelism {self.parallelism} out of range")
+        if not 8 * self.parallelism <= self.memory_kib <= ARGON2_MAX_MEMORY_KIB:
+            raise FormatError(f"Argon2id memory {self.memory_kib} KiB out of range")
+        if not 1 <= self.iterations <= ARGON2_MAX_ITERATIONS:
+            raise FormatError(f"Argon2id iterations {self.iterations} out of range")
+
+    @property
+    def work(self) -> int:
+        return self.memory_kib * self.iterations
+
+
+@dataclass(frozen=True)
+class Pbkdf2:
+    """Legacy PBKDF2-HMAC-SHA256 parameters. Writers use Argon2id; this exists to read old
+    blobs and to let the vector generator reproduce the committed PBKDF2 vectors."""
+
+    iterations: int = PBKDF2_ITERATIONS
+
+
+PasswordKdf = t.Union[Argon2id, Pbkdf2]
+ARGON2_DEFAULT = Argon2id()
+password_kdf: PasswordKdf = ARGON2_DEFAULT  # what writers use when not told otherwise
 
 
 def prefix(kind: int) -> bytes:
@@ -56,6 +101,26 @@ def hkdf(ikm: bytes, salt: bytes, info: bytes) -> bytes:
 def pbkdf2(password: str, salt: bytes, iterations: int) -> bytes:
     kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=iterations)
     return kdf.derive(password.encode("utf-8"))
+
+
+def argon2id(password: str, salt: bytes, p: Argon2id) -> bytes:
+    return hash_secret_raw(
+        password.encode("utf-8"), salt, time_cost=p.iterations, memory_cost=p.memory_kib,
+        parallelism=p.parallelism, hash_len=KEY_LEN, type=Argon2Type.ID, version=19,
+    )
+
+
+def password_wrap_key(password: str, salt: bytes, kdf: PasswordKdf) -> bytes:
+    if isinstance(kdf, Argon2id):
+        return argon2id(password, salt, kdf)
+    return pbkdf2(password, salt, kdf.iterations)
+
+
+def _kdf_params(kdf: PasswordKdf) -> bytes:
+    if isinstance(kdf, Argon2id):
+        kdf.check()
+        return struct.pack(">BIIB", KDF_ARGON2ID, kdf.memory_kib, kdf.iterations, kdf.parallelism)
+    return struct.pack(">BI", KDF_PBKDF2, kdf.iterations)
 
 
 class Reader:
@@ -91,8 +156,16 @@ class Recipient:
     salt: bytes = b""
     wrap_iv: bytes = b""
     wrapped_key: bytes = b""
-    iterations: int = 0  # password / PBKDF2 only
+    kdf: t.Optional[PasswordKdf] = None  # password recipients only
     supported: bool = False
+
+    @property
+    def pbkdf2_work(self) -> int:
+        return self.kdf.iterations if isinstance(self.kdf, Pbkdf2) else 0
+
+    @property
+    def argon2_work(self) -> int:
+        return self.kdf.work if isinstance(self.kdf, Argon2id) else 0
 
 
 def _parse_recipient(r: Reader) -> Recipient:
@@ -108,13 +181,20 @@ def _parse_recipient(r: Reader) -> Recipient:
         if length < 1:
             raise FormatError("bad password recipient length")
         kdf = body.u8()
-        if kdf != KDF_PBKDF2:
+        keys = SALT_LEN + IV_LEN + WRAPPED_LEN
+        if kdf == KDF_PBKDF2:
+            if length != 1 + 4 + keys:
+                raise FormatError("bad password recipient length")
+            rec.kdf = Pbkdf2(body.u32())
+            if not 1 <= rec.kdf.iterations <= PBKDF2_MAX_ITERATIONS:
+                raise FormatError(f"PBKDF2 iterations {rec.kdf.iterations} out of range")
+        elif kdf == KDF_ARGON2ID:
+            if length != 1 + 9 + keys:
+                raise FormatError("bad password recipient length")
+            rec.kdf = Argon2id(body.u32(), body.u32(), body.u8())
+            rec.kdf.check()
+        else:
             return rec  # unknown KDF: skip
-        if length != 1 + 4 + SALT_LEN + IV_LEN + WRAPPED_LEN:
-            raise FormatError("bad password recipient length")
-        rec.iterations = body.u32()
-        if not 1 <= rec.iterations <= PBKDF2_MAX_ITERATIONS:
-            raise FormatError(f"PBKDF2 iterations {rec.iterations} out of range")
     else:
         return rec  # unknown type: skip
     rec.salt, rec.wrap_iv, rec.wrapped_key = body.take(SALT_LEN), body.take(IV_LEN), body.take(WRAPPED_LEN)
@@ -127,8 +207,10 @@ def _parse_recipients(r: Reader) -> t.List[Recipient]:
     if count > MAX_RECIPIENTS:
         raise FormatError(f"{count} recipients (more than {MAX_RECIPIENTS})")
     recips = [_parse_recipient(r) for _ in range(count)]
-    if sum(x.iterations for x in recips) > MAX_PBKDF2_WORK:
+    if sum(x.pbkdf2_work for x in recips) > MAX_PBKDF2_WORK:
         raise FormatError("password recipients need too much PBKDF2 work")
+    if sum(x.argon2_work for x in recips) > MAX_ARGON2_WORK:
+        raise FormatError("password recipients need too much Argon2id work")
     return recips
 
 
@@ -137,14 +219,32 @@ def _wrap_aad(pfx: bytes, context: bytes, index: int, rtype: int) -> bytes:
 
 
 def wrap_recipients(
-    key: bytes, pfx: bytes, context: bytes, secrets: t.Sequence[bytes], passwords: t.Sequence[str], rand: Rand
+    key: bytes,
+    pfx: bytes,
+    context: bytes,
+    secrets: t.Sequence[bytes],
+    passwords: t.Sequence[str],
+    rand: Rand,
+    kdf: t.Optional[PasswordKdf] = None,
 ) -> bytes:
     """Wrap `key` for every secret, then every password; return recipCount|records."""
-    creds = [(R_SECRET, s) for s in secrets] + [(R_PASSWORD, p) for p in passwords]
+    kdf = kdf or password_kdf
+    passwords = list(dict.fromkeys(passwords))
+    creds = [(R_SECRET, s) for s in dict.fromkeys(secrets)] + [(R_PASSWORD, p) for p in passwords]
     if not creds:
         raise ValueError("no secrets or passwords to encrypt for (the result could never be opened)")
     if len(creds) > MAX_RECIPIENTS:
         raise ValueError(f"at most {MAX_RECIPIENTS} recipients")
+    if "" in passwords:
+        raise ValueError("a password is empty")
+    # Never write what readers refuse to open: check the limits before any KDF work.
+    if isinstance(kdf, Argon2id):
+        kdf.check()
+        work, limit = kdf.work, MAX_ARGON2_WORK
+    else:
+        work, limit = kdf.iterations, MAX_PBKDF2_WORK
+    if work * len(passwords) > limit:
+        raise ValueError(f"too many passwords ({len(passwords)}): at most {limit // work} with these KDF parameters")
     out = [struct.pack(">H", len(creds))]
     for i, (rtype, cred) in enumerate(creds):
         salt, wrap_iv = rand(SALT_LEN), rand(IV_LEN)
@@ -153,9 +253,8 @@ def wrap_recipients(
             wrapped = AESGCM(hkdf(cred, salt, PASSKEY_INFO)).encrypt(wrap_iv, key, aad)
             body = salt + wrap_iv + wrapped
         else:
-            wk = pbkdf2(cred, salt, PBKDF2_ITERATIONS)
-            wrapped = AESGCM(wk).encrypt(wrap_iv, key, aad)
-            body = bytes([KDF_PBKDF2]) + struct.pack(">I", PBKDF2_ITERATIONS) + salt + wrap_iv + wrapped
+            wrapped = AESGCM(password_wrap_key(cred, salt, kdf)).encrypt(wrap_iv, key, aad)
+            body = _kdf_params(kdf) + salt + wrap_iv + wrapped
         out.append(struct.pack(">BH", rtype, len(body)) + body)
     return b"".join(out)
 
@@ -167,17 +266,29 @@ def unwrap_key(
     secrets: t.Sequence[bytes],
     passwords: t.Sequence[str],
 ) -> t.Optional[bytes]:
-    """The key from the first recipient any secret/password opens (secrets first), else None."""
+    """The key from the first recipient any secret/password opens (secrets first), else None.
+
+    A recipient whose KDF fails (out of memory, say) doesn't stop the others from being tried;
+    if nothing else opens, that failure is raised as KdfError.
+    """
+    failed: t.Optional[BaseException] = None
     attempts = [(R_SECRET, s) for s in secrets] + [(R_PASSWORD, p) for p in passwords]
     for rtype, cred in attempts:
         for i, r in enumerate(recips):
             if not r.supported or r.type != rtype:
                 continue
-            wk = hkdf(cred, r.salt, PASSKEY_INFO) if rtype == R_SECRET else pbkdf2(cred, r.salt, r.iterations)
+            try:
+                wk = hkdf(cred, r.salt, PASSKEY_INFO) if rtype == R_SECRET else password_wrap_key(cred, r.salt, r.kdf)
+            except (HashingError, MemoryError, UnicodeEncodeError) as e:
+                failed = e
+                continue
             try:
                 return AESGCM(wk).decrypt(r.wrap_iv, r.wrapped_key, _wrap_aad(pfx, context, i, rtype))
             except InvalidTag:
                 continue
+    if failed is not None:
+        # the type name only: a UnicodeEncodeError's text would quote the password
+        raise KdfError(f"a password recipient could not be tried ({type(failed).__name__})") from None
     return None
 
 
@@ -194,7 +305,12 @@ class Sealed:
 
 
 def seal(
-    plaintext: bytes, name: str, secrets: t.Sequence[bytes], passwords: t.Sequence[str], rand: t.Optional[Rand] = None
+    plaintext: bytes,
+    name: str,
+    secrets: t.Sequence[bytes],
+    passwords: t.Sequence[str],
+    rand: t.Optional[Rand] = None,
+    kdf: t.Optional[PasswordKdf] = None,
 ) -> bytes:
     rand = rand or os.urandom
     key, data_iv = rand(KEY_LEN), rand(IV_LEN)
@@ -205,7 +321,7 @@ def seal(
         + data_iv
         + struct.pack(">H", len(name_utf8))
         + name_utf8
-        + wrap_recipients(key, pfx, data_iv, secrets, passwords, rand)
+        + wrap_recipients(key, pfx, data_iv, secrets, passwords, rand, kdf)
     )
     return header + AESGCM(key).encrypt(data_iv, plaintext, header)
 
@@ -264,10 +380,16 @@ class Doc:
     block_ids: t.List[bytes] = field(default_factory=list)  # manifest of the header it came from
 
     @classmethod
-    def new(cls, secrets: t.Sequence[bytes], passwords: t.Sequence[str], rand: t.Optional[Rand] = None) -> "Doc":
+    def new(
+        cls,
+        secrets: t.Sequence[bytes],
+        passwords: t.Sequence[str],
+        rand: t.Optional[Rand] = None,
+        kdf: t.Optional[PasswordKdf] = None,
+    ) -> "Doc":
         rand = rand or os.urandom
         doc_id, key = rand(ID_LEN), rand(KEY_LEN)
-        recips = wrap_recipients(key, prefix(KIND_DOC_HEADER), doc_id, secrets, passwords, rand)
+        recips = wrap_recipients(key, prefix(KIND_DOC_HEADER), doc_id, secrets, passwords, rand, kdf)
         return cls(doc_id, key, recips)
 
     def header(self, block_ids: t.Sequence[bytes]) -> bytes:

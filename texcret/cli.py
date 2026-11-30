@@ -10,7 +10,8 @@ try:
 except PackageNotFoundError:
     __version__ = "unknown"
 
-app = typer.Typer(add_completion=False, no_args_is_help=True)
+# Never print local variables in tracebacks: they hold passwords and secrets.
+app = typer.Typer(add_completion=False, no_args_is_help=True, pretty_exceptions_show_locals=False)
 
 for cmd in commands.__all__:
     app.command()(cmd)

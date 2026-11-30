@@ -67,14 +67,26 @@ def creds(vid: str, spec: list) -> tuple[list, list, list]:
     return secrets, passwords, listed
 
 
-def sealed(vid: str, name: str, pt: bytes, spec: list) -> dict:
+PBKDF2 = v3.Pbkdf2()  # legacy: readers only; kept so the original vectors stay byte-identical
+ARGON2_TEST = v3.Argon2id(memory_kib=1024, iterations=1, parallelism=1)  # cheap, for the test suites
+
+
+def kdf_json(kdf) -> dict:
+    if isinstance(kdf, v3.Argon2id):
+        return {"kdf": "argon2id", "memory_kib": kdf.memory_kib, "iterations": kdf.iterations,
+                "parallelism": kdf.parallelism}
+    return {"kdf": "pbkdf2", "iterations": kdf.iterations}
+
+
+def sealed(vid: str, name: str, pt: bytes, spec: list, kdf=PBKDF2) -> dict:
     secrets, passwords, listed = creds(vid, spec)
     rand = Rand(vid)
-    blob = v3.seal(pt, name, secrets, passwords, rand)
+    blob = v3.seal(pt, name, secrets, passwords, rand, kdf)
     return {
         "id": vid,
         "kind": "sealed",
         "name": name,
+        **({"password_kdf": kdf_json(kdf)} if passwords else {}),
         "plaintext_b64": b64(pt),
         "credentials": listed,
         "random_hex": rand.hex(),
@@ -83,10 +95,10 @@ def sealed(vid: str, name: str, pt: bytes, spec: list) -> dict:
     }
 
 
-def document(vid: str, pts: list, spec: list) -> dict:
+def document(vid: str, pts: list, spec: list, kdf=PBKDF2) -> dict:
     secrets, passwords, listed = creds(vid, spec)
     rand = Rand(vid)
-    doc = v3.Doc.new(secrets, passwords, rand)
+    doc = v3.Doc.new(secrets, passwords, rand, kdf)
     blocks = [doc.seal_block(pt, rand) for pt in pts]
     header = doc.header([bid for bid, _ in blocks])
     markdown = "# Title\n" + to_markdown(header)
@@ -95,6 +107,7 @@ def document(vid: str, pts: list, spec: list) -> dict:
     return {
         "id": vid,
         "kind": "document",
+        **({"password_kdf": kdf_json(kdf)} if passwords else {}),
         "credentials": listed,
         "random_hex": rand.hex(),
         "doc_id_hex": doc.doc_id.hex(),
@@ -138,6 +151,7 @@ def sealed_with_unknown_recipient(vid: str, future: bytes) -> dict:
         "kind": "sealed",
         "name": "---",
         "plaintext_b64": b64(pt),
+        "password_kdf": kdf_json(PBKDF2),
         "credentials": [{"type": "password", "password": pw}],
         "random_hex": rand.hex(),
         "blob_b64": b64(header + AESGCM(key).encrypt(data_iv, pt, header)),
@@ -162,8 +176,8 @@ def main() -> None:
         sealed_with_unknown_recipient(
             "sealed-unknown-recipient-type", bytes([0x7F]) + struct.pack(">H", 5) + b"later"
         ),
-        sealed_with_unknown_recipient(  # a password recipient with a KDF from the future (#4)
-            "sealed-unknown-kdf", bytes([v3.R_PASSWORD]) + struct.pack(">H", 6) + bytes([0x02]) + b"argon"
+        sealed_with_unknown_recipient(  # a password recipient with a KDF from the future
+            "sealed-unknown-kdf", bytes([v3.R_PASSWORD]) + struct.pack(">H", 6) + bytes([0x7F]) + b"later"
         ),
         document(
             "doc-3-blocks",
@@ -171,6 +185,15 @@ def main() -> None:
             [S, "document password"],
         ),
         document("doc-other", [b"from another document"], ["document password"]),
+        # Argon2id (what writers produce since #4)
+        sealed("sealed-argon2-password", "---", b"Argon2id-wrapped\n", ["correct horse battery staple"],
+               ARGON2_TEST),
+        sealed("sealed-argon2-mixed", "---", "Секрет 🔐 for three".encode(),
+               [S, "first password, then several more words!", "second-password-π"], v3.Argon2id(2048, 2, 2)),
+        sealed("sealed-argon2-default-params", "---", b"64 MiB, 3 passes, 1 lane", ["default parameters phrase"],
+               v3.ARGON2_DEFAULT),
+        document("doc-argon2", [b"argon block one", "two ✓".encode()], [S, "argon document passphrase 42"],
+                 ARGON2_TEST),
     ]
     by_id = {v["id"]: v for v in vectors}
 
@@ -209,6 +232,20 @@ def main() -> None:
     sp = v3.prefix(v3.KIND_SEALED) + fixed("hand/iv", 12) + struct.pack(">H", 3) + b"---"
     heavy = b"".join(
         bytes([v3.R_PASSWORD]) + struct.pack(">HBI", 81, v3.KDF_PBKDF2, 7_000_000) + fixed(f"heavy/{i}", 76)
+        for i in range(3)
+    )
+    a2 = by_id["sealed-argon2-password"]
+    a2b = base64.b64decode(a2["blob_b64"])
+    a2_rec = 9 + 12 + 2 + 3 + 2  # the only (password) record: type1 len2 kdf1 memory4 iterations4 parallelism1
+    a2_mem, a2_it, a2_par = a2_rec + 4, a2_rec + 8, a2_rec + 12
+
+    def a2_with(off: int, fmt: str, value) -> str:
+        values = value if isinstance(value, tuple) else (value,)
+        return b64(a2b[:off] + struct.pack(fmt, *values) + a2b[off + struct.calcsize(fmt):])
+
+    heavy_a2 = b"".join(
+        bytes([v3.R_PASSWORD]) + struct.pack(">HBIIB", 86, v3.KDF_ARGON2ID, v3.ARGON2_MAX_MEMORY_KIB, 16, 1)
+        + fixed(f"heavy-a2/{i}", 76)
         for i in range(3)
     )
     negatives = [
@@ -270,6 +307,28 @@ def main() -> None:
         {"id": "doc-header-wrong-password", "header_b64": doc["header_b64"],
          "blob_b64": doc["blocks"][0]["blob_b64"],
          "use": [{"type": "password", "password": "not the document password"}], "expect": "no-key"},
+        {"id": "argon2-wrong-password", "blob_b64": a2["blob_b64"],
+         "use": [{"type": "password", "password": "correct horse battery stapler"}], "expect": "no-key"},
+        {"id": "argon2-params-changed", "blob_b64": a2_with(a2_mem, ">I", 2048),  # valid, but not what wrapped it
+         "use": a2["credentials"], "expect": "no-key"},
+        {"id": "argon2-memory-too-high", "blob_b64": a2_with(a2_mem, ">I", v3.ARGON2_MAX_MEMORY_KIB + 1),
+         "use": a2["credentials"], "expect": "error"},
+        {"id": "argon2-memory-below-8-per-lane", "blob_b64": a2_with(a2_mem, ">I", 7),
+         "use": a2["credentials"], "expect": "error"},
+        {"id": "argon2-iterations-zero", "blob_b64": a2_with(a2_it, ">I", 0),
+         "use": a2["credentials"], "expect": "error"},
+        {"id": "argon2-iterations-too-high", "blob_b64": a2_with(a2_it, ">I", v3.ARGON2_MAX_ITERATIONS + 1),
+         "use": a2["credentials"], "expect": "error"},
+        {"id": "argon2-parallelism-zero", "blob_b64": a2_with(a2_par, ">B", 0),
+         "use": a2["credentials"], "expect": "error"},
+        {"id": "argon2-parallelism-too-high", "blob_b64": a2_with(a2_par, ">B", v3.ARGON2_MAX_PARALLELISM + 1),
+         "use": a2["credentials"], "expect": "error"},
+        {"id": "argon2-memory-below-8-per-lane-p2", "blob_b64": a2_with(a2_mem, ">IIB", (15, 1, 2)),
+         "use": a2["credentials"], "expect": "error"},
+        {"id": "argon2-bad-record-length", "blob_b64": a2_with(a2_rec + 1, ">H", 85),
+         "use": a2["credentials"], "expect": "error"},
+        {"id": "argon2-too-much-work", "blob_b64": b64(sp + struct.pack(">H", 3) + heavy_a2 + fixed("hand/ct", 32)),
+         "use": a2["credentials"], "expect": "error"},
     ]
 
     out = {

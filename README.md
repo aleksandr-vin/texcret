@@ -63,7 +63,29 @@ If you don't have a Yubikey that supports largeBlobs, you can use platform's pas
 
 ### Password
 
-If you want you can use password as well.
+If you want you can use password as well. Read this first:
+
+**A password recipient can be attacked offline, forever.** Anyone who gets a copy of a texcret (a
+published page, a backup, a leaked file) can guess passwords on their own hardware, at their own
+pace, for as long as they like. Nothing rate-limits them and the ciphertext never changes. Argon2id
+(64 MiB, 3 passes per guess) makes each guess expensive, but a guessable password is still
+guessable. For anything important use a largeBlob/passkey secret instead, or in addition (the
+planned WebAuthn PRF and public-key recipients, #5 and #6, are the better long-term options).
+
+So texcret refuses weak passwords when encrypting (never when decrypting):
+
+- The strength check is [zxcvbn](https://github.com/zxcvbn-ts/zxcvbn): a password must score 4/4.
+  That is a floor (over 10^10 estimated guesses, and only English dictionaries), not proof of a good
+  password. The pages and the CLI use different zxcvbn ports, which now and then disagree.
+  The pages show feedback as you type; the CLI prints it and stops.
+- Generate one instead: the **Generate passphrase** button on the pages, or
+  `texcret gen-passphrase` (6 random words from the [EFF large wordlist](https://www.eff.org/dice),
+  about 77 bits).
+- CLI only: `--hibp` also refuses passwords found in
+  [Have I Been Pwned](https://haveibeenpwned.com/Passwords). It is a k-anonymity range query: only
+  the first 5 hex digits of the password's SHA-1 are sent, never the password. Off by default;
+  the pages never make this request.
+- CLI only: `--allow-weak-password` encrypts anyway, with a loud warning.
 
 
 ## Running locally
@@ -208,5 +230,20 @@ same bytes (v2 is read-only now). A test fails if a committed file differs from 
 produces, so only regenerate on purpose:
 
     uv run python tests/vectors/generate_v3.py
+
+The browser's Argon2id ([hash-wasm](https://github.com/Daninet/hash-wasm)), password strength
+([zxcvbn-ts](https://github.com/zxcvbn-ts/zxcvbn)) and wordlist are vendored in `public/vendor/`
+(versions in the folder names, licenses next to them). Each file is the upstream file inside a
+one-line wrapper that keeps it off the page's globals and AMD loader. `texcret.js` loads them from
+next to itself (or `Texcret.vendorBase`), pinned by Subresource Integrity (`Texcret.VENDOR`): Argon2
+with the page, so passwords work offline, and the rest on first use or `Texcret.preload()`. The tests
+check the pins, and that unwrapped files match the recorded upstream hashes. To update one, wrap the
+file from the npm tarball (`npm pack <name>@<version>`) the same way, then update its path and hash in
+`Texcret.VENDOR` (`openssl dgst -sha384 -binary <file> | base64`) and the upstream hash in
+`tests/js/passwords.test.mjs`.
+
+Pages that embed `texcret.js` from another origin need it served with CORS (GitHub Pages does), and a
+Content-Security-Policy, if any, must allow `'wasm-unsafe-eval'` for Argon2id. Pages opened from
+`file://` can't load Argon2id; serve them over HTTP(S).
 
 CI runs both suites on Gitea (`.gitea/workflows/ci.yml`).

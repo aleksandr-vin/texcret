@@ -5,7 +5,7 @@ import typer
 from rich import print
 from rich.progress import track
 
-from texcret import v3
+from texcret import passwords, v3
 from texcret.utils import prep_secrets
 
 
@@ -22,6 +22,12 @@ def encrypt(
     reset_external_cache: bool = typer.Option(
         False, help="Reset external password cache (if pinentry is available)"
     ),
+    allow_weak_password: bool = typer.Option(
+        False, "--allow-weak-password", help="Encrypt even for passwords that fail the strength (or --hibp) check; loud warning"
+    ),
+    hibp: bool = typer.Option(
+        False, "--hibp", help="Also refuse passwords found in Have I Been Pwned (sends a 5-hex-digit SHA-1 prefix)"
+    ),
 ):
     """Encrypt files."""
     (storage_secrets, used_passwords) = prep_secrets(
@@ -37,8 +43,17 @@ def encrypt(
         typer.secho("No secrets or passwords to encrypt for.", fg="red")
         raise typer.Exit(11)
 
+    if used_passwords and not passwords.gate(
+        used_passwords, allow_weak=allow_weak_password, hibp=hibp, echo=lambda m: typer.secho(m, fg="red")
+    ):
+        raise typer.Exit(12)
+
     for p in track(paths, description="Encrypting"):
-        blob = v3.seal(p.read_bytes(), p.name, storage_secrets, used_passwords)
+        try:
+            blob = v3.seal(p.read_bytes(), p.name, storage_secrets, used_passwords)
+        except ValueError as e:
+            typer.secho(f"Can't encrypt {p}: {e}", fg="red")
+            raise typer.Exit(13) from None
         (out_dir or p.parent).mkdir(parents=True, exist_ok=True)
         dst = (out_dir or p.parent) / (p.name + ".enc")
         dst.write_bytes(blob)

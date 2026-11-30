@@ -11,6 +11,10 @@
       "id": "sealed-password",
       "kind": "sealed",
       "name": "---",
+      "password_kdf": {
+        "kdf": "pbkdf2",
+        "iterations": 200000
+      },
       "plaintext_b64": "VGhpcyB0ZXh0IG11c3QgYmUgc2VjdXJlZAo=",
       "credentials": [
         {
@@ -51,6 +55,10 @@
       "id": "sealed-mixed-4-recipients",
       "kind": "sealed",
       "name": "---",
+      "password_kdf": {
+        "kdf": "pbkdf2",
+        "iterations": 200000
+      },
       "plaintext_b64": "TXVsdGktbGluZSDwn5SQCtGB0LXQutGA0LXRggogIGluZGVudGVkCg==",
       "credentials": [
         {
@@ -89,6 +97,10 @@
       "id": "sealed-file-unicode-name",
       "kind": "sealed",
       "name": "отчёт 2025.bin",
+      "password_kdf": {
+        "kdf": "pbkdf2",
+        "iterations": 200000
+      },
       "plaintext_b64": "olioeAeqW4DOQq2NVPJ3yV+uj12xVoU9JKmVH9vST1kayRzqiw7V1hS3hrGw3MXINKFTMHk76qDAVzkG8qKw3LDOSCRgnbVfAz73gS1lL8jogN4NmDbTlE06hMwr+yEIADmx3L0QFm9WUfD0sFF6KtB1CZyS+qLlvGQZV98NdaNFGDwzluO3Okgaek5PRmTmchUMWgePtNxmxGMEAudKUtm8iQrmuvpen88VE5ErGDfpxy1aP/tcWsx/FWiInLG9Vje6MSauhgvzJxP0Ra/6MOXrkOqdoUjRRzaqLJ3kJtbwUQazIZKSJiA2//rsrlRNznwytA74J/DFhA4LDCipZwzMLW7oNZRClbx3jFO8FLJfOhiPdUdZwm0l0o8+cLA9vuuBerWAbtEOrWBI",
       "credentials": [
         {
@@ -129,6 +141,10 @@
       "id": "sealed-large",
       "kind": "sealed",
       "name": "big.txt",
+      "password_kdf": {
+        "kdf": "pbkdf2",
+        "iterations": 200000
+      },
       "plaintext_b64": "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",
       "credentials": [
         {
@@ -156,6 +172,10 @@
       "kind": "sealed",
       "name": "---",
       "plaintext_b64": "UmVhZGVycyBza2lwIHJlY2lwaWVudHMgdGhleSBkb24ndCB1bmRlcnN0YW5kLg==",
+      "password_kdf": {
+        "kdf": "pbkdf2",
+        "iterations": 200000
+      },
       "credentials": [
         {
           "type": "password",
@@ -176,6 +196,10 @@
       "kind": "sealed",
       "name": "---",
       "plaintext_b64": "UmVhZGVycyBza2lwIHJlY2lwaWVudHMgdGhleSBkb24ndCB1bmRlcnN0YW5kLg==",
+      "password_kdf": {
+        "kdf": "pbkdf2",
+        "iterations": 200000
+      },
       "credentials": [
         {
           "type": "password",
@@ -188,12 +212,16 @@
         "719d101344d39ae3087ba6fd73989f56",
         "c18efca8367a0cf327683cd5"
       ],
-      "blob_b64": "VFhDMwAAAwEAdKjEpl14vrHgLALrAAMtLS0AAgEABgJhcmdvbgEAUQEAAw1AcZ0QE0TTmuMIe6b9c5ifVsGO/Kg2egzzJ2g81TxqfUjtV5klUVMxDbe3EtgEZo3QBiUBEKAocwA0h6VFb3t8k5bJ0dSDWi3Onn7I6owOG89dLDg43Maeq3YjNH4rhDUL8tXeD0qkiHKoDGAOkHA6T56YhmF64saGrw+PogsnH4duGdNnWKWYwNjB",
+      "blob_b64": "VFhDMwAAAwEAdKjEpl14vrHgLALrAAMtLS0AAgEABn9sYXRlcgEAUQEAAw1AcZ0QE0TTmuMIe6b9c5ifVsGO/Kg2egzzJ2g81TxqfUjtV5klUVMxDbe3EtgEZo3QBiUBEKAocwA0h6VFb3t8k5bJ0dSDWi3Onn7I6owOG89dLDg43Maeq3YjNH4rhDUL8tXeD0qkiHKoDGAOkHA6T56YhmF64saGrw9b6/UhDfs5vcUhtdU24YkM",
       "encoder": "hand-built (not reproducible by seal())"
     },
     {
       "id": "doc-3-blocks",
       "kind": "document",
+      "password_kdf": {
+        "kdf": "pbkdf2",
+        "iterations": 200000
+      },
       "credentials": [
         {
           "type": "secret",
@@ -242,6 +270,10 @@
     {
       "id": "doc-other",
       "kind": "document",
+      "password_kdf": {
+        "kdf": "pbkdf2",
+        "iterations": 200000
+      },
       "credentials": [
         {
           "type": "password",
@@ -266,6 +298,143 @@
         }
       ],
       "markdown": "# Title\n\n[Texcret start]: #\n\nVFhDMwAAAwIAnZXVO+ik4W1d2i8p4sJJpAABAQBRAQADDUCbrIBh4PP5ewqJsWED9PFN1A82piJp\nlcIhrsCFa/6YxGVElYnzf7m8pl1/i9Yq/C9MwLoOzWVqvaM3XJmUrTavXbwZ7io0sX9ISl1JAAGw\n+RzgGeJOYlPdrfweYGKv1bQYd3220nGW5e94Wly1/0peW4W2H6jnr0I2nqrtgeY=\n\n[Texcret end]: #\n\n[Texcret start]: #\n\nVFhDMwAAAwMAnZXVO+ik4W1d2i8p4sJJpLD5HOAZ4k5iU92t/B5gYq9i72O5rRdgLvLCZV+XW193\nZQqL+HaUyLNiI50EiFEoA2gJm9+qpJsOxfKUeCXzSr+i\n\n[Texcret end]: #\n\nText after block 0.\n"
+    },
+    {
+      "id": "sealed-argon2-password",
+      "kind": "sealed",
+      "name": "---",
+      "password_kdf": {
+        "kdf": "argon2id",
+        "memory_kib": 1024,
+        "iterations": 1,
+        "parallelism": 1
+      },
+      "plaintext_b64": "QXJnb24yaWQtd3JhcHBlZAo=",
+      "credentials": [
+        {
+          "type": "password",
+          "password": "correct horse battery staple"
+        }
+      ],
+      "random_hex": [
+        "6d77653b7c1e6a2316145b1a6b3fe399df8994d612c83229d0beabe11991672d",
+        "43f41b19f4a37483b8afb8ff",
+        "4663006c700bc05eb675dde99f6d3fcf",
+        "3a31621a84b3a5fab64c83fc"
+      ],
+      "blob_b64": "VFhDMwAAAwEAQ/QbGfSjdIO4r7j/AAMtLS0AAQEAVgIAAAQAAAAAAQFGYwBscAvAXrZ13emfbT/POjFiGoSzpfq2TIP8ZczYZD74rQ9UWfsCgridnasy14oG7mGdHJZ3XbNZDGoAKOOfYl61Lyyzz74rDNiqMCrqGCkJ71R7otPUCIgi5Xpg7DqWQZ36k3y2SuvK3euS",
+      "blob_b64_pretty": "VFhDMwAAAwEAQ/QbGfSjdIO4r7j/AAMtLS0AAQEAVgIAAAQAAAAAAQFGYwBscAvAXrZ13emfbT/P\nOjFiGoSzpfq2TIP8ZczYZD74rQ9UWfsCgridnasy14oG7mGdHJZ3XbNZDGoAKOOfYl61Lyyzz74r\nDNiqMCrqGCkJ71R7otPUCIgi5Xpg7DqWQZ36k3y2SuvK3euS"
+    },
+    {
+      "id": "sealed-argon2-mixed",
+      "kind": "sealed",
+      "name": "---",
+      "password_kdf": {
+        "kdf": "argon2id",
+        "memory_kib": 2048,
+        "iterations": 2,
+        "parallelism": 2
+      },
+      "plaintext_b64": "0KHQtdC60YDQtdGCIPCflJAgZm9yIHRocmVl",
+      "credentials": [
+        {
+          "type": "secret",
+          "secret_b64": "sxwumzuDbzo1mzwnGWY11hfpw8II7J04G3uzPxcS0YA="
+        },
+        {
+          "type": "password",
+          "password": "first password, then several more words!"
+        },
+        {
+          "type": "password",
+          "password": "second-password-π"
+        }
+      ],
+      "random_hex": [
+        "28cb29ded87a377d26bda51a9763a657fc49a369fc36973828c4c7c275ab668f",
+        "f746c9185fced3738d861757",
+        "ae25c54100f9bd36690a86a4930b7fe3",
+        "19b0227b8179c474015ad652",
+        "4d97c2e87721e274e20957e5dd73532d",
+        "eccbf7352a4af598d11f0519",
+        "2bb36b7b1e0ccc5829abd2e7e95a7b65",
+        "fa2bafb55a4b85944be63f3f"
+      ],
+      "blob_b64": "VFhDMwAAAwEA90bJGF/O03ONhhdXAAMtLS0AAwAATK4lxUEA+b02aQqGpJMLf+MZsCJ7gXnEdAFa1lJh8tvx1/fN60cVZmFu0BiG8Bx3gy+J+KpLIjnmiakkoHNTg6ZbHjgHOfyOkvuG9kgBAFYCAAAIAAAAAAICTZfC6Hch4nTiCVfl3XNTLezL9zUqSvWY0R8FGXDepR4niIZWECwqKLqpYmDPAdPFOkxcifPc2Wn4mVQhvIscmmVSSfew6JUynDNptgEAVgIAAAgAAAAAAgIrs2t7HgzMWCmr0ufpWntl+iuvtVpLhZRL5j8/W8cnjCZjOfeo29DRxRtJLRO9MfC56gdy1x8L74Dm8nndShuX6e7lVwLaRl1jt4IVxsjBv5QqhvMw5ScNqF1LonDdFB2Wllk8xnHG1zFVN9lTRONlqhQ6R1rhNA==",
+      "blob_b64_pretty": "VFhDMwAAAwEA90bJGF/O03ONhhdXAAMtLS0AAwAATK4lxUEA+b02aQqGpJMLf+MZsCJ7gXnEdAFa\n1lJh8tvx1/fN60cVZmFu0BiG8Bx3gy+J+KpLIjnmiakkoHNTg6ZbHjgHOfyOkvuG9kgBAFYCAAAI\nAAAAAAICTZfC6Hch4nTiCVfl3XNTLezL9zUqSvWY0R8FGXDepR4niIZWECwqKLqpYmDPAdPFOkxc\nifPc2Wn4mVQhvIscmmVSSfew6JUynDNptgEAVgIAAAgAAAAAAgIrs2t7HgzMWCmr0ufpWntl+iuv\ntVpLhZRL5j8/W8cnjCZjOfeo29DRxRtJLRO9MfC56gdy1x8L74Dm8nndShuX6e7lVwLaRl1jt4IV\nxsjBv5QqhvMw5ScNqF1LonDdFB2Wllk8xnHG1zFVN9lTRONlqhQ6R1rhNA=="
+    },
+    {
+      "id": "sealed-argon2-default-params",
+      "kind": "sealed",
+      "name": "---",
+      "password_kdf": {
+        "kdf": "argon2id",
+        "memory_kib": 65536,
+        "iterations": 3,
+        "parallelism": 1
+      },
+      "plaintext_b64": "NjQgTWlCLCAzIHBhc3NlcywgMSBsYW5l",
+      "credentials": [
+        {
+          "type": "password",
+          "password": "default parameters phrase"
+        }
+      ],
+      "random_hex": [
+        "49d0e39d0256d9b11509e3f02e60c4b6c28b1ede406ba69560a59f767f363e00",
+        "51b00573aea3a88c0fb8c861",
+        "cd38f05d9c06f42cc0f8ac35c43da766",
+        "7a1c342ffbab3f625940b4b0"
+      ],
+      "blob_b64": "VFhDMwAAAwEAUbAFc66jqIwPuMhhAAMtLS0AAQEAVgIAAQAAAAAAAwHNOPBdnAb0LMD4rDXEPadmehw0L/urP2JZQLSwEkOOJGKRIJuOCsVg36NYzUb9wvcrTlNpRyl0yDcec+7+oHhqaBEihAnFsE/LtVahLoqWdmUFeB8fbz+NVHFcXip3wh5nWcHW7nhyZhPH6BJU2pwDoIOCNg==",
+      "blob_b64_pretty": "VFhDMwAAAwEAUbAFc66jqIwPuMhhAAMtLS0AAQEAVgIAAQAAAAAAAwHNOPBdnAb0LMD4rDXEPadm\nehw0L/urP2JZQLSwEkOOJGKRIJuOCsVg36NYzUb9wvcrTlNpRyl0yDcec+7+oHhqaBEihAnFsE/L\ntVahLoqWdmUFeB8fbz+NVHFcXip3wh5nWcHW7nhyZhPH6BJU2pwDoIOCNg=="
+    },
+    {
+      "id": "doc-argon2",
+      "kind": "document",
+      "password_kdf": {
+        "kdf": "argon2id",
+        "memory_kib": 1024,
+        "iterations": 1,
+        "parallelism": 1
+      },
+      "credentials": [
+        {
+          "type": "secret",
+          "secret_b64": "Pss6sWHVhFjwNW12DSOFN3s7oevmEmKI/5vDsXMSUl8="
+        },
+        {
+          "type": "password",
+          "password": "argon document passphrase 42"
+        }
+      ],
+      "random_hex": [
+        "dd44f5cae6b0136488b2df52bef252ad",
+        "e0b649544184492e49c06fff50fb8ecfa1366670b4b1e2f4f2748ab9f1dd5c6a",
+        "77cbece4d6c963660fa3476caa1bfe69",
+        "78598a9c5016c8a30904912f",
+        "28556aa6a2cf178781f9405be86aecc1",
+        "b815d2e6ca7ffca7b07ee9f4",
+        "97633133b93d4e3be7aeacd983fb90f1",
+        "8bb076a238204d7f871052f0",
+        "801acbba74f0c6fa8ab800cfb6de5ad4",
+        "67048f6e283fe14a3fc7502f"
+      ],
+      "doc_id_hex": "dd44f5cae6b0136488b2df52bef252ad",
+      "header_b64": "VFhDMwAAAwIA3UT1yuawE2SIst9SvvJSrQACAABMd8vs5NbJY2YPo0dsqhv+aXhZipxQFsijCQSRL42JrogSjzPGmlreZEbOUeBBn08WBCJEE1yvY+7g9KD/b8jPwSglx3utmmBLHSQ3ogEAVgIAAAQAAAAAAQEoVWqmos8Xh4H5QFvoauzBuBXS5sp//Kewfun0un4lAzwU47l3RXxlj3kWUc2lLQRB5vh2RTB5wM4bAmUhH/HDfRDSlA0V7PXYW1O5AAKXYzEzuT1OO+eurNmD+5DxgBrLunTwxvqKuADPtt5a1Py8tXmutr/zRvlcadWAqpO4G2r/ETFtNlQh0o8jXNR9",
+      "blocks": [
+        {
+          "block_id_hex": "97633133b93d4e3be7aeacd983fb90f1",
+          "plaintext_b64": "YXJnb24gYmxvY2sgb25l",
+          "blob_b64": "VFhDMwAAAwMA3UT1yuawE2SIst9SvvJSrZdjMTO5PU47566s2YP7kPGLsHaiOCBNf4cQUvC6KOCDgGMR1iaYMNdIb+UknPtMncjdCYcGxV5ikBJ+"
+        },
+        {
+          "block_id_hex": "801acbba74f0c6fa8ab800cfb6de5ad4",
+          "plaintext_b64": "dHdvIOKckw==",
+          "blob_b64": "VFhDMwAAAwMA3UT1yuawE2SIst9SvvJSrYAay7p08Mb6irgAz7beWtRnBI9uKD/hSj/HUC8+ZlGXC7VjeHUGIZYm5U4i+6KPga6YAw=="
+        }
+      ],
+      "markdown": "# Title\n\n[Texcret start]: #\n\nVFhDMwAAAwIA3UT1yuawE2SIst9SvvJSrQACAABMd8vs5NbJY2YPo0dsqhv+aXhZipxQFsijCQSR\nL42JrogSjzPGmlreZEbOUeBBn08WBCJEE1yvY+7g9KD/b8jPwSglx3utmmBLHSQ3ogEAVgIAAAQA\nAAAAAQEoVWqmos8Xh4H5QFvoauzBuBXS5sp//Kewfun0un4lAzwU47l3RXxlj3kWUc2lLQRB5vh2\nRTB5wM4bAmUhH/HDfRDSlA0V7PXYW1O5AAKXYzEzuT1OO+eurNmD+5DxgBrLunTwxvqKuADPtt5a\n1Py8tXmutr/zRvlcadWAqpO4G2r/ETFtNlQh0o8jXNR9\n\n[Texcret end]: #\n\n[Texcret start]: #\n\nVFhDMwAAAwMA3UT1yuawE2SIst9SvvJSrZdjMTO5PU47566s2YP7kPGLsHaiOCBNf4cQUvC6KOCD\ngGMR1iaYMNdIb+UknPtMncjdCYcGxV5ikBJ+\n\n[Texcret end]: #\n\nText after block 0.\n\n[Texcret start]: #\n\nVFhDMwAAAwMA3UT1yuawE2SIst9SvvJSrYAay7p08Mb6irgAz7beWtRnBI9uKD/hSj/HUC8+ZlGX\nC7VjeHUGIZYm5U4i+6KPga6YAw==\n\n[Texcret end]: #\n\nText after block 1.\n"
     }
   ],
   "negative": [
@@ -567,6 +736,127 @@
         }
       ],
       "expect": "no-key"
+    },
+    {
+      "id": "argon2-wrong-password",
+      "blob_b64": "VFhDMwAAAwEAQ/QbGfSjdIO4r7j/AAMtLS0AAQEAVgIAAAQAAAAAAQFGYwBscAvAXrZ13emfbT/POjFiGoSzpfq2TIP8ZczYZD74rQ9UWfsCgridnasy14oG7mGdHJZ3XbNZDGoAKOOfYl61Lyyzz74rDNiqMCrqGCkJ71R7otPUCIgi5Xpg7DqWQZ36k3y2SuvK3euS",
+      "use": [
+        {
+          "type": "password",
+          "password": "correct horse battery stapler"
+        }
+      ],
+      "expect": "no-key"
+    },
+    {
+      "id": "argon2-params-changed",
+      "blob_b64": "VFhDMwAAAwEAQ/QbGfSjdIO4r7j/AAMtLS0AAQEAVgIAAAgAAAAAAQFGYwBscAvAXrZ13emfbT/POjFiGoSzpfq2TIP8ZczYZD74rQ9UWfsCgridnasy14oG7mGdHJZ3XbNZDGoAKOOfYl61Lyyzz74rDNiqMCrqGCkJ71R7otPUCIgi5Xpg7DqWQZ36k3y2SuvK3euS",
+      "use": [
+        {
+          "type": "password",
+          "password": "correct horse battery staple"
+        }
+      ],
+      "expect": "no-key"
+    },
+    {
+      "id": "argon2-memory-too-high",
+      "blob_b64": "VFhDMwAAAwEAQ/QbGfSjdIO4r7j/AAMtLS0AAQEAVgIABAABAAAAAQFGYwBscAvAXrZ13emfbT/POjFiGoSzpfq2TIP8ZczYZD74rQ9UWfsCgridnasy14oG7mGdHJZ3XbNZDGoAKOOfYl61Lyyzz74rDNiqMCrqGCkJ71R7otPUCIgi5Xpg7DqWQZ36k3y2SuvK3euS",
+      "use": [
+        {
+          "type": "password",
+          "password": "correct horse battery staple"
+        }
+      ],
+      "expect": "error"
+    },
+    {
+      "id": "argon2-memory-below-8-per-lane",
+      "blob_b64": "VFhDMwAAAwEAQ/QbGfSjdIO4r7j/AAMtLS0AAQEAVgIAAAAHAAAAAQFGYwBscAvAXrZ13emfbT/POjFiGoSzpfq2TIP8ZczYZD74rQ9UWfsCgridnasy14oG7mGdHJZ3XbNZDGoAKOOfYl61Lyyzz74rDNiqMCrqGCkJ71R7otPUCIgi5Xpg7DqWQZ36k3y2SuvK3euS",
+      "use": [
+        {
+          "type": "password",
+          "password": "correct horse battery staple"
+        }
+      ],
+      "expect": "error"
+    },
+    {
+      "id": "argon2-iterations-zero",
+      "blob_b64": "VFhDMwAAAwEAQ/QbGfSjdIO4r7j/AAMtLS0AAQEAVgIAAAQAAAAAAAFGYwBscAvAXrZ13emfbT/POjFiGoSzpfq2TIP8ZczYZD74rQ9UWfsCgridnasy14oG7mGdHJZ3XbNZDGoAKOOfYl61Lyyzz74rDNiqMCrqGCkJ71R7otPUCIgi5Xpg7DqWQZ36k3y2SuvK3euS",
+      "use": [
+        {
+          "type": "password",
+          "password": "correct horse battery staple"
+        }
+      ],
+      "expect": "error"
+    },
+    {
+      "id": "argon2-iterations-too-high",
+      "blob_b64": "VFhDMwAAAwEAQ/QbGfSjdIO4r7j/AAMtLS0AAQEAVgIAAAQAAAAAEQFGYwBscAvAXrZ13emfbT/POjFiGoSzpfq2TIP8ZczYZD74rQ9UWfsCgridnasy14oG7mGdHJZ3XbNZDGoAKOOfYl61Lyyzz74rDNiqMCrqGCkJ71R7otPUCIgi5Xpg7DqWQZ36k3y2SuvK3euS",
+      "use": [
+        {
+          "type": "password",
+          "password": "correct horse battery staple"
+        }
+      ],
+      "expect": "error"
+    },
+    {
+      "id": "argon2-parallelism-zero",
+      "blob_b64": "VFhDMwAAAwEAQ/QbGfSjdIO4r7j/AAMtLS0AAQEAVgIAAAQAAAAAAQBGYwBscAvAXrZ13emfbT/POjFiGoSzpfq2TIP8ZczYZD74rQ9UWfsCgridnasy14oG7mGdHJZ3XbNZDGoAKOOfYl61Lyyzz74rDNiqMCrqGCkJ71R7otPUCIgi5Xpg7DqWQZ36k3y2SuvK3euS",
+      "use": [
+        {
+          "type": "password",
+          "password": "correct horse battery staple"
+        }
+      ],
+      "expect": "error"
+    },
+    {
+      "id": "argon2-parallelism-too-high",
+      "blob_b64": "VFhDMwAAAwEAQ/QbGfSjdIO4r7j/AAMtLS0AAQEAVgIAAAQAAAAAAQlGYwBscAvAXrZ13emfbT/POjFiGoSzpfq2TIP8ZczYZD74rQ9UWfsCgridnasy14oG7mGdHJZ3XbNZDGoAKOOfYl61Lyyzz74rDNiqMCrqGCkJ71R7otPUCIgi5Xpg7DqWQZ36k3y2SuvK3euS",
+      "use": [
+        {
+          "type": "password",
+          "password": "correct horse battery staple"
+        }
+      ],
+      "expect": "error"
+    },
+    {
+      "id": "argon2-memory-below-8-per-lane-p2",
+      "blob_b64": "VFhDMwAAAwEAQ/QbGfSjdIO4r7j/AAMtLS0AAQEAVgIAAAAPAAAAAQJGYwBscAvAXrZ13emfbT/POjFiGoSzpfq2TIP8ZczYZD74rQ9UWfsCgridnasy14oG7mGdHJZ3XbNZDGoAKOOfYl61Lyyzz74rDNiqMCrqGCkJ71R7otPUCIgi5Xpg7DqWQZ36k3y2SuvK3euS",
+      "use": [
+        {
+          "type": "password",
+          "password": "correct horse battery staple"
+        }
+      ],
+      "expect": "error"
+    },
+    {
+      "id": "argon2-bad-record-length",
+      "blob_b64": "VFhDMwAAAwEAQ/QbGfSjdIO4r7j/AAMtLS0AAQEAVQIAAAQAAAAAAQFGYwBscAvAXrZ13emfbT/POjFiGoSzpfq2TIP8ZczYZD74rQ9UWfsCgridnasy14oG7mGdHJZ3XbNZDGoAKOOfYl61Lyyzz74rDNiqMCrqGCkJ71R7otPUCIgi5Xpg7DqWQZ36k3y2SuvK3euS",
+      "use": [
+        {
+          "type": "password",
+          "password": "correct horse battery staple"
+        }
+      ],
+      "expect": "error"
+    },
+    {
+      "id": "argon2-too-much-work",
+      "blob_b64": "VFhDMwAAAwEAq7v+S6wjgNzZVKiKAAMtLS0AAwEAVgIABAAAAAAAEAH7wOVfgN/zmxY+yLz4zqLOzYCgz8ARPz1Ka/NzJTEqrbhTK0w36fEr9d//trMS//+HhLuuX/x/C6y4tR/jPPtEvmEqKP4wPPG9qDdhAQBWAgAEAAAAAAAQAUUU4dCqd5U6UKNW9KMNDFaPmqpOUT/CRzUVzxigUhmPf1MfrzL8aFUYHk+qRgYYSZum4yYbnUmUBKujDjYW4lXhRK9H5NLAdjBfR3MBAFYCAAQAAAAAABAB+MxaJWa27H63FEKK9TZEy/49TYJw7tQW9NWHHCjU3nnDKYfTnbugLX0ElElHDNP5wCBWOiNdzLzN4ZVGYiQiT5e/ZlEOEw22ZlHZan0aJSm8L/tMIRBbjN+DnyCFhWlHi6ULhbr5fwZcrPPT",
+      "use": [
+        {
+          "type": "password",
+          "password": "correct horse battery staple"
+        }
+      ],
+      "expect": "error"
     }
   ]
 }
