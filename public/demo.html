@@ -65,8 +65,8 @@
   </p>
 </div>
 
-<p><button id="register">Register key + store secret</button> Register writes a secret into the key’s largeBlob</p>
-<p><button id="authenticate">Authenticate + read secret</button> Authenticate reads it and decrypts it</p>
+<p><button id="register">Register key</button> Creates a credential with WebAuthn PRF. Register at least two authenticators, or add a strong password: losing all of them loses the content</p>
+<p><button id="authenticate">Authenticate</button> Loads the key’s PRF epoch keys (and, to decrypt old texcrets, its largeBlob secret)</p>
 <p><button id="fake">Fake secret</button> Generates random secret for the demo</p>
 <p><button id="pass-to-secret">Load secret from password</button> Loads secret from the password</p>
 
@@ -169,22 +169,21 @@
     Texcret.setRPName("Tex(t Se)cret Demo");
     Texcret.setUser("jay@example.com", "Jay");
 
-    let secretsLoaded = 0;
+    function showLoaded() {
+      $("#authState").textContent = Texcret.loadedText();
+      $("#authState").className = Texcret._loaded() ? "ok" : "muted";
+    }
+
+    document.addEventListener("visibilitychange", showLoaded); // PRF keys are dropped when the page is hidden
 
     async function doRegister() {
-      await Texcret.registerNewCredentialAndLoadSecret(onSecretLoaded = () => {
-        secretsLoaded += 1;
-        $("#authState").textContent = "" + (secretsLoaded) + " secret(s): loaded (last from registration)";
-        $("#authState").className = "ok";
-      });
+      await Texcret.registerPrfCredential(showLoaded);
     }
 
     async function doAuthenticate() {
-      await Texcret.authenticateAndLoadSecret(onSecretLoaded = () => {
-        secretsLoaded += 1;
-        $("#authState").textContent = "" + (secretsLoaded) + " secret(s): loaded (last from authentication)";
-        $("#authState").className = "ok";
-      });
+      const matches = await Texcret.findAllTexcrets();
+      const epochs = Texcret.epochsIn([$("#ct").value, ...matches.map((m) => m.text)]);
+      await Texcret.authenticate(showLoaded, { epochs });
     }
 
     async function doLoadPassword() {
@@ -194,11 +193,7 @@
         log("❌ Password does not match confirmation!");
         return;
       }
-      await Texcret.loadPassword(pass, onOk = () => {
-        secretsLoaded = Texcret._secretsB64.length + Texcret._passwords.length;
-        $("#authState").textContent = "" + (secretsLoaded) + " secret(s): loaded (last is password)";
-        $("#authState").className = "ok";
-      }, onError = (msg) => {
+      await Texcret.loadPassword(pass, showLoaded, onError = (msg) => {
         log(msg);
       });
     }
@@ -220,15 +215,11 @@
       }
     }
 
-    // ---- Fake: generate random secret (not stored anywhere)
+    // ---- Fake: a random PRF epoch key (not from any authenticator)
     async function doFake() {
-      const secret = Texcret.randBytes(32); // store this in largeBlob
-      const secretB64 = Texcret.b64(secret); // ArrayBuffer -> b64
-      Texcret._secretsB64.push(secretB64);
-      secretsLoaded += 1;
-      $("#authState").textContent = "" + (secretsLoaded) + " secret(s): loaded (last fake)";
-      $("#authState").className = "ok";
-      log("✅ Faked secret (" + (secret.byteLength) + " bytes) loaded.");
+      await Texcret._addPrfKey(Texcret.randBytes(8), Texcret.epoch, Texcret.randBytes(32));
+      showLoaded();
+      log("✅ Faked PRF key loaded.");
     }
 
     async function doDecretex() {
@@ -267,9 +258,7 @@
     $("#forget-pass").onclick = () => {
       Texcret.clearPasswords();
       $("#password").value = $("#confirm").value = $("#pass-strength").textContent = "";
-      secretsLoaded = Texcret._secretsB64.length;
-      $("#authState").textContent = secretsLoaded ? secretsLoaded + " secret(s): loaded" : "(secret not loaded)";
-      $("#authState").className = secretsLoaded ? "ok" : "muted";
+      showLoaded();
     };
     Texcret.preload(); // encrypting should work offline too
     $('#fake').onclick = doFake;

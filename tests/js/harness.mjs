@@ -64,8 +64,11 @@ export function useCredential(T, cred) {
 export const vectorsV3 = JSON.parse(readFileSync(`${ROOT}tests/vectors/v3.json`, "utf8"));
 
 /** Credentials (v3 vector `credentials` / negative `use`) into a Texcret instance. */
-export function useCredentials(T, creds) {
-  for (const c of creds) useCredential(T, c);
+export async function useCredentials(T, creds) {
+  for (const c of creds) {
+    if (c.type === "prf") await T._addPrfKey(b64ToU8(c.cred_hash_b64), c.epoch, b64ToU8(c.key_b64));
+    else useCredential(T, c);
+  }
 }
 
 /** A vector's `password_kdf` as Texcret.V3.ARGON2 (null for PBKDF2 / no passwords). */

@@ -158,7 +158,7 @@ def test_cli_refuses_weak_password(tmp_path, monkeypatch, cmd_mod, cmd):
 def test_cli_secrets_only_needs_no_password_check(tmp_path, monkeypatch):
     f = tmp_path / "a.bin"
     f.write_bytes(b"x")
-    monkeypatch.setattr(enc_cmd, "prep_secrets", lambda *a, **k: ([b"\x01" * 32], []))
+    monkeypatch.setattr(enc_cmd, "prep_secrets", lambda *a, **k: ([v3.PrfKey(b"c" * 8, 1, b"\x01" * 32)], []))
     monkeypatch.setattr(P, "pwned_count", lambda pw: pytest.fail("no password, no lookup"))
     assert runner.invoke(app, ["encrypt", str(f), "--hibp"]).exit_code == 0
 

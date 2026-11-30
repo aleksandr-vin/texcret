@@ -5,6 +5,7 @@ import typer
 from rich import print
 from rich.progress import track
 
+from texcret import prf
 from texcret.utils import open_blob, prep_secrets
 
 
@@ -21,8 +22,12 @@ def decrypt(
     reset_external_cache: bool = typer.Option(
         False, help="Reset external password cache (if pinentry is available)"
     ),
+    security_key: bool = typer.Option(
+        False, "--security-key", help="Also use this origin's PRF credentials on the plugged-in security key"
+    ),
 ):
     """Decrypt files."""
+    epochs = prf.epochs_in(p.read_bytes() for p in paths)
     (storage_secrets, used_passwords) = prep_secrets(
         origin,
         password,
@@ -30,6 +35,8 @@ def decrypt(
         force_secrets=force_secrets,
         allow_external_password_cache=allow_external_password_cache,
         reset_external_cache=reset_external_cache,
+        security_key=security_key and bool(epochs),
+        epochs=epochs,
     )
 
     for encp in track(paths, description="Decrypting"):

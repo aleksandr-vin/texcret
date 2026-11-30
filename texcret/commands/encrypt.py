@@ -5,7 +5,7 @@ import typer
 from rich import print
 from rich.progress import track
 
-from texcret import passwords, v3
+from texcret import passwords, prf, v3
 from texcret.utils import prep_secrets
 
 
@@ -22,6 +22,10 @@ def encrypt(
     reset_external_cache: bool = typer.Option(
         False, help="Reset external password cache (if pinentry is available)"
     ),
+    security_key: bool = typer.Option(
+        False, "--security-key", help="Also use this origin's PRF credentials on the plugged-in security key"
+    ),
+    epoch: int = typer.Option(prf.DEFAULT_EPOCH, min=0, max=2**32 - 1, help="Current epoch: PRF keys to encrypt for"),
     allow_weak_password: bool = typer.Option(
         False, "--allow-weak-password", help="Encrypt even for passwords that fail the strength (or --hibp) check; loud warning"
     ),
@@ -37,10 +41,13 @@ def encrypt(
         force_secrets=force_secrets,
         allow_external_password_cache=allow_external_password_cache,
         reset_external_cache=reset_external_cache,
+        security_key=security_key,
+        epochs=[epoch],
     )
+    write_secrets = prf.writers(storage_secrets, epoch, warn=lambda m: typer.secho(m, fg="red"))
 
-    if not storage_secrets and not used_passwords:
-        typer.secho("No secrets or passwords to encrypt for.", fg="red")
+    if not write_secrets and not used_passwords:
+        typer.secho(f"No PRF keys (epoch {epoch}) or passwords to encrypt for.", fg="red")
         raise typer.Exit(11)
 
     if used_passwords and not passwords.gate(
@@ -50,12 +57,12 @@ def encrypt(
 
     for p in track(paths, description="Encrypting"):
         try:
-            blob = v3.seal(p.read_bytes(), p.name, storage_secrets, used_passwords)
+            blob = v3.seal(p.read_bytes(), p.name, write_secrets, used_passwords)
         except ValueError as e:
             typer.secho(f"Can't encrypt {p}: {e}", fg="red")
             raise typer.Exit(13) from None
         (out_dir or p.parent).mkdir(parents=True, exist_ok=True)
         dst = (out_dir or p.parent) / (p.name + ".enc")
         dst.write_bytes(blob)
-        n = len(storage_secrets) + len(used_passwords)
+        n = len(write_secrets) + len(used_passwords)
         print(f"[green]✓[/green] {p} -> {dst}  (recipients={n})")

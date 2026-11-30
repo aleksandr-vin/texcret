@@ -70,8 +70,8 @@
   </p>
 </div>
 
-<p><button id="register">Register key + store secret</button> Register writes a secret into the key’s largeBlob</p>
-<p><button id="authenticate">Authenticate + read secret</button> Authenticate reads it and decrypts it</p>
+<p><button id="register">Register key</button> Creates a credential with WebAuthn PRF. Register at least two authenticators, or add a strong password: losing all of them loses the content</p>
+<p><button id="authenticate">Authenticate</button> Loads the key’s PRF epoch keys (and, to decrypt old texcrets, its largeBlob secret)</p>
 
 <hr />
 
@@ -148,33 +148,27 @@
   const token = q.get('token'); // from CLI
   const localhost = q.get('lh') || 'https://localhost:8443'; // from CLI
 
+  const epochs = (q.get('epochs') || '').split(',').filter((e) => /^\d{1,10}$/.test(e)).map(Number); // from CLI
+
   async function init() {
     Texcret.log = log;
 
     Texcret.setRPName("Tex(t Se)cret");
 
-    let secretsLoaded = 0;
+    function showLoaded() {
+      $("#authState").textContent = Texcret.loadedText();
+      $("#authState").className = Texcret._loaded() ? "ok" : "muted";
+    }
+
+    document.addEventListener("visibilitychange", showLoaded); // PRF keys are dropped when the page is hidden
 
     async function doRegister() {
-      const userEmail = $("#user-email").value;
-      const userName = $("#user-name").value;
-      Texcret.setUser(userEmail, userName);
-      await Texcret.registerNewCredentialAndLoadSecret(onSecretLoaded = () => {
-        secretsLoaded += 1;
-        $("#authState").textContent = "" + (secretsLoaded) + " secret(s): loaded (last from registration)";
-        $("#authState").className = "ok";
-      });
+      Texcret.setUser($("#user-email").value, $("#user-name").value);
+      await Texcret.registerPrfCredential(showLoaded, { keepRaw: true, epochs });
     }
 
     async function doAuthenticate() {
-      const userEmail = $("#user-email").value;
-      const userName = $("#user-name").value;
-      Texcret.setUser(userEmail, userName);
-      await Texcret.authenticateAndLoadSecret(onSecretLoaded = () => {
-        secretsLoaded += 1;
-        $("#authState").textContent = "" + (secretsLoaded) + " secret(s): loaded (last from authentication)";
-        $("#authState").className = "ok";
-      });
+      await Texcret.authenticate(showLoaded, { keepRaw: true, epochs });
     }
 
     async function doLoadPassword() {
@@ -184,18 +178,22 @@
         log("❌ Password does not match confirmation!");
         return;
       }
-      await Texcret.loadPassword(pass, onOk = () => {
-        secretsLoaded = Texcret._secretsB64.length + Texcret._passwords.length;
-        $("#authState").textContent = "" + (secretsLoaded) + " secret(s): loaded (last is password)";
-        $("#authState").className = "ok";
-      }, onError = (msg) => {
+      await Texcret.loadPassword(pass, showLoaded, onError = (msg) => {
         log(msg);
       });
     }
 
     async function doSendToCLI() {
       try {
-        const data = Texcret.enc.encode(JSON.stringify({ secretsB64: Texcret._secretsB64, passwords: Texcret._passwords }));
+        if (Texcret._passwords.length === 0) {
+          log("❌ Load a password first: the CLI opens what is sent with a password.");
+          return;
+        }
+        // epoch keys only, never anything a whole credential could be rebuilt from
+        const prf = Texcret._prfKeys.filter((k) => k.raw).map((k) => (
+          { credHashB64: Texcret.b64(k.credHash), epoch: k.epoch, keyB64: Texcret.b64(k.raw) }
+        ));
+        const data = Texcret.enc.encode(JSON.stringify({ secretsB64: Texcret._secretsB64, passwords: Texcret._passwords, prf }));
         const out = await Texcret.encrypt(data, "secretsB64");
         if (!out) {
           log("❌ Nothing was sent (see above).");
@@ -227,9 +225,7 @@
     $("#forget-pass").onclick = () => {
       Texcret.clearPasswords();
       $("#password").value = $("#confirm").value = $("#pass-strength").textContent = "";
-      secretsLoaded = Texcret._secretsB64.length;
-      $("#authState").textContent = secretsLoaded ? secretsLoaded + " secret(s): loaded" : "(secret not loaded)";
-      $("#authState").className = secretsLoaded ? "ok" : "muted";
+      showLoaded();
     };
     Texcret.preload(); // encrypting should work offline too
     $('#send-to-cli').onclick = doSendToCLI;

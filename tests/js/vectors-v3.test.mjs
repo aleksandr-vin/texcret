@@ -17,7 +17,7 @@ for (const v of SEALED) {
   for (const [i, cred] of v.credentials.entries()) {
     test(`decrypt ${v.id} with credential #${i} (${cred.type})`, async () => {
       const { Texcret } = loadTexcret();
-      useCredentials(Texcret, [cred]);
+      await useCredentials(Texcret, [cred]);
       const res = await Texcret.decrypt(b64ToU8(v.blob_b64));
       assert.ok(res, "decrypt returned nothing");
       assert.equal(res.name, v.name);
@@ -30,7 +30,9 @@ for (const v of SEALED) {
     test(`encrypt reproduces Python bytes exactly: ${v.id}`, async () => {
       const crypto = replayCrypto(v.random_hex);
       const { Texcret } = loadTexcret({ crypto, argon2: argon2Of(v) });
-      useCredentials(Texcret, v.credentials);
+      await useCredentials(Texcret, v.credentials);
+      Texcret.legacyLargeBlobWrite = true; // the vectors cover largeBlob writing; encrypt() itself no longer does it
+      if (v.id === "sealed-prf-mixed") Texcret._writeCredentials = Texcret._credentials; // two epochs in one blob
       const out = await Texcret.encrypt(b64ToU8(v.plaintext_b64), v.name);
       assert.ok(out, "encrypt returned nothing");
       assert.equal(crypto.remaining(), 0, "not all replayed randomness was consumed");
@@ -50,7 +52,7 @@ for (const v of DOCS) {
   for (const [i, cred] of v.credentials.entries()) {
     test(`document ${v.id}: header then blocks with credential #${i} (${cred.type})`, async () => {
       const { Texcret } = loadTexcret();
-      useCredentials(Texcret, [cred]);
+      await useCredentials(Texcret, [cred]);
       const h = await Texcret.decrypt(b64ToU8(v.header_b64));
       assert.ok(h?.header, "header did not unlock");
       assert.equal(h.buffer.length, 0);
@@ -66,7 +68,7 @@ for (const v of DOCS) {
 test("a document block needs its header first, and cleanSecrets forgets headers", async () => {
   const v = DOCS[0];
   const { Texcret, logs } = loadTexcret();
-  useCredentials(Texcret, v.credentials);
+  await useCredentials(Texcret, v.credentials);
   assert.equal(await Texcret.decrypt(b64ToU8(v.blocks[0].blob_b64)), undefined);
   assert.match(lastError(logs), NO_HEADER);
   await Texcret.decrypt(b64ToU8(v.header_b64));
@@ -79,7 +81,7 @@ test("a document block needs its header first, and cleanSecrets forgets headers"
 for (const n of N) {
   test(`negative: ${n.id}`, async () => {
     const { Texcret, logs } = loadTexcret();
-    useCredentials(Texcret, n.use);
+    await useCredentials(Texcret, n.use);
     if (n.header_b64) {
       const h = await Texcret.decrypt(b64ToU8(n.header_b64));
       if (!h) {
@@ -97,7 +99,7 @@ for (const n of N) {
     else {
       assert.doesNotMatch(err, NO_KEY);
       assert.doesNotMatch(err, NO_HEADER);
-      assert.match(err, /modified|not listed|version|kind|flags|Truncated|iterations|length|recipients|PBKDF2 work|Argon2id|encoded data/i);
+      assert.match(err, /modified|not listed|version|kind|flags|Truncated|iterations|length|recipients|PBKDF2 work|Argon2id|PRF|encoded data/i);
     }
   });
 }
@@ -114,7 +116,7 @@ for (const v of SEALED.filter((x) => !["sealed-large", "sealed-argon2-default-pa
   test(`flipping any header byte fails: ${v.id}`, async () => {
     const blob = b64ToU8(v.blob_b64);
     const { Texcret } = loadTexcret();
-    useCredentials(Texcret, v.credentials);
+    await useCredentials(Texcret, v.credentials);
     const headerLen = Texcret.parseV3(blob).header.length;
     for (const off of [...Array(headerLen).keys(), blob.length - 1]) {
       assert.equal(await Texcret.decrypt(flipped(blob, off)), undefined, `offset ${off}`);
@@ -127,12 +129,12 @@ test("flipping any byte of a document header or block fails", async () => {
   const header = b64ToU8(v.header_b64);
   for (let off = 0; off < header.length; off++) {
     const { Texcret } = loadTexcret();
-    useCredentials(Texcret, v.credentials);
+    await useCredentials(Texcret, v.credentials);
     const res = await Texcret.decrypt(flipped(header, off));
     assert.ok(!res?.header, `header offset ${off} unlocked`);
   }
   const { Texcret } = loadTexcret();
-  useCredentials(Texcret, v.credentials);
+  await useCredentials(Texcret, v.credentials);
   assert.ok((await Texcret.decrypt(header)).header);
   const block = b64ToU8(v.blocks[0].blob_b64);
   for (let off = 0; off < block.length; off++) {
@@ -159,7 +161,7 @@ test("decretex unlocks headers first, whatever the node order", async () => {
   const sealed = SEALED.find((x) => x.id === "sealed-password");
   const sealedNode = node(sealed.blob_b64);
   const { Texcret, logs } = loadTexcret();
-  useCredentials(Texcret, [...v.credentials, ...sealed.credentials]);
+  await useCredentials(Texcret, [...v.credentials, ...sealed.credentials]);
   await Texcret.decretex([blocks[2], header, blocks[0], sealedNode, blocks[1]]);
   assert.equal(header.nodeValue, "");
   assert.deepEqual(
@@ -175,7 +177,7 @@ test("a second, different header for the same document is rejected", async () =>
   const v = DOCS.find((x) => x.id === "doc-3-blocks");
   const n = N.find((x) => x.id === "doc-header-manifest-flip");
   const { Texcret, logs } = loadTexcret();
-  useCredentials(Texcret, v.credentials);
+  await useCredentials(Texcret, v.credentials);
   assert.ok((await Texcret.decrypt(b64ToU8(v.header_b64))).header);
   assert.equal(await Texcret.decrypt(b64ToU8(n.header_b64)), undefined);
   assert.match(lastError(logs), /Conflicting document headers/);
@@ -200,7 +202,7 @@ test("a malformed texcret on the page doesn't stop the others", async () => {
   const header = pageNode(v.header_b64);
   const block = pageNode(v.blocks[0].blob_b64);
   const { Texcret } = loadTexcret();
-  useCredentials(Texcret, v.credentials);
+  await useCredentials(Texcret, v.credentials);
   await Texcret.decretex([junk, header, block]);
   assert.equal(junk.nodeValue, "see VFhDMwAAA, ok");
   assert.equal(block.nodeValue, new TextDecoder().decode(b64ToU8(v.blocks[0].plaintext_b64)));
@@ -212,7 +214,7 @@ test("conflicting headers: no block of that document opens (same rule as the CLI
   const other = N.find((x) => x.id === "doc-header-manifest-flip"); // same docId, different bytes
   const block = pageNode(v.blocks[0].blob_b64);
   const { Texcret } = loadTexcret();
-  useCredentials(Texcret, v.credentials);
+  await useCredentials(Texcret, v.credentials);
   await Texcret.decretex([pageNode(v.header_b64), pageNode(other.header_b64), block]);
   assert.equal(block.nodeValue, v.blocks[0].blob_b64);
 });
@@ -221,7 +223,7 @@ test("an identical duplicate header is fine", async () => {
   const v = DOCS.find((x) => x.id === "doc-3-blocks");
   const block = pageNode(v.blocks[0].blob_b64);
   const { Texcret } = loadTexcret();
-  useCredentials(Texcret, v.credentials);
+  await useCredentials(Texcret, v.credentials);
   await Texcret.decretex([pageNode(v.header_b64), pageNode(v.header_b64), block]);
   assert.equal(block.nodeValue, new TextDecoder().decode(b64ToU8(v.blocks[0].plaintext_b64)));
 });
@@ -229,7 +231,7 @@ test("an identical duplicate header is fine", async () => {
 test("decretex warns about blocks missing from the page", async () => {
   const v = DOCS.find((x) => x.id === "doc-3-blocks");
   const { Texcret, logs } = loadTexcret();
-  useCredentials(Texcret, v.credentials);
+  await useCredentials(Texcret, v.credentials);
   await Texcret.decretex([pageNode(v.header_b64), pageNode(v.blocks[0].blob_b64)]);
   assert.ok(logs.includes("⚠️ 2 block(s) listed in a document header are missing from the page."), logs.join("\n"));
 });

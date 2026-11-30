@@ -6,7 +6,7 @@ import typer
 from rich import print
 from rich.progress import track
 
-from texcret import blocks, v3
+from texcret import blocks, prf, v3
 from texcret.utils import prep_secrets, has_blocks, open_blob
 from texcret.constants import TEXCRETED_BLOCK_RE
 
@@ -124,6 +124,9 @@ def detexcret(
     reset_external_cache: bool = typer.Option(
         False, help="Reset external password cache (if pinentry is available)"
     ),
+    security_key: bool = typer.Option(
+        False, "--security-key", help="Also use this origin's PRF credentials on the plugged-in security key"
+    ),
 ):
     """Detexcret files."""
 
@@ -140,6 +143,7 @@ def detexcret(
         print("Nothing to do.")
         return
 
+    epochs = prf.epochs_in(f.blob for p in action_paths for f in blocks.scan(p.read_text()))
     (storage_secrets, used_passwords) = prep_secrets(
         origin,
         password,
@@ -147,6 +151,8 @@ def detexcret(
         force_secrets=force_secrets,
         allow_external_password_cache=allow_external_password_cache,
         reset_external_cache=reset_external_cache,
+        security_key=security_key and bool(epochs),
+        epochs=epochs,
     )
 
     for p in track(action_paths, description="Detexcreting"):
