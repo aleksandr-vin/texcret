@@ -38,6 +38,7 @@ window.Texcret = {
   MAX_EPOCHS: 8, // at most this many epochs per page (two per touch)
   _dropped: new Set(), // credential hashes whose keys were removed when the page was hidden
   _prfIds: new Map(), // credential hash -> raw id, of PRF credentials seen on this page
+  _dialogs: 0, // our own WebAuthn dialogs that are open
   _busy: 0, // decretex() is using document keys
   _passwords: [], // loaded by loadPassword() call
   _docs: new Map(), // unlocked v3 document headers: docId hex -> { key, blockIds, header }
@@ -226,6 +227,21 @@ window.Texcret = {
 
   // PRF keys don't outlive the page being in front (called on visibilitychange / pagehide).
   // encrypt() then refuses until they are back (or forgotten): it would leave their owners out.
+  // Some platforms hide the page behind our own passkey dialog: that waits until the dialog is done.
+  _onHidden() { if (this._dialogs === 0) this.dropPrfKeys(); },
+
+  // Runs fn with a WebAuthn dialog; if the page isn't in front soon after, everything is dropped.
+  async _dialog(fn) {
+    this._dialogs++;
+    try {
+      return await fn();
+    } finally {
+      const inFront = await this._untilVisible();
+      this._dialogs--;
+      if (!inFront && this._dialogs === 0) this.dropPrfKeys();
+    }
+  },
+
   dropPrfKeys() {
     if (!this._busy) this._docs = new Map();
     if (this._prfKeys.length === 0) return;
@@ -263,7 +279,7 @@ window.Texcret = {
     this._checkEpoch(epoch);
     const id = this.hex(credHash);
     const key = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey"]);
-    this._dropped.delete(id);
+    if (epoch === this.epoch) this._dropped.delete(id);
     this._prfKeys = this._prfKeys.filter((k) => this.hex(k.credHash) !== id || k.epoch !== epoch);
     this._prfKeys.push({ credHash, epoch, key, ...(keepRaw ? { raw: raw.slice() } : {}) });
     raw.fill(0);
@@ -293,7 +309,7 @@ window.Texcret = {
       return;
     }
     try {
-      const cred = await navigator.credentials.create({
+      const cred = await this._dialog(() => navigator.credentials.create({
         publicKey: {
           challenge: this.randBytes(32),
           rp: this.rp,
@@ -311,13 +327,15 @@ window.Texcret = {
           attestation: "none",
           extensions: { prf: {} },
         }
-      });
+      }));
       const prf = cred.getClientExtensionResults().prf;
       if (!prf || !prf.enabled) {
         this.log("❌ This authenticator or browser doesn't support WebAuthn PRF. The new credential can't be used; "
           + "delete it from the authenticator and try another one.");
         return;
       }
+      const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", cred.rawId)).slice(0, 8);
+      this._prfIds.set(this.hex(hash), cred.rawId);
       this.log("✅ Registered a PRF credential. Register a second authenticator too, or add a strong password: "
         + "losing all of them loses the content.");
       await this.authenticate(onLoaded, {
@@ -354,7 +372,7 @@ window.Texcret = {
         };
         if (allowCredentials) publicKey.allowCredentials = allowCredentials;
         if (legacy && !credHash) publicKey.extensions.largeBlob = { read: true };
-        const assertion = await navigator.credentials.get({ publicKey });
+        const assertion = await this._dialog(() => navigator.credentials.get({ publicKey }));
         const ext = assertion.getClientExtensionResults() || {};
         if (ext.largeBlob && ext.largeBlob.blob) blob = ext.largeBlob.blob;
         const results = ext.prf && ext.prf.results;
@@ -376,10 +394,16 @@ window.Texcret = {
       failed = true;
       this.log("❌ Authentication failed:", e.message); console.error(e);
     }
-    const inFront = await this._untilVisible();
+    const hidden = () => typeof document !== "undefined" && document.hidden;
+    let inFront = !hidden();
     for (const [hash, epoch, raw] of got) {
       if (inFront) await this._addPrfKey(hash, epoch, new Uint8Array(raw), keepRaw);
-      else { new Uint8Array(raw).fill(0); this._dropped.add(this.hex(hash)); }
+      else new Uint8Array(raw).fill(0);
+    }
+    if (got.length && hidden()) { // also when it was hidden while the keys were being added
+      inFront = false;
+      this.dropPrfKeys();
+      this._dropped.add(this.hex(credHash));
     }
     if (got.length && !inFront) this.log("🔐 PRF keys discarded (the page is hidden). Authenticate again to go on.");
     else if (got.length) this.log(`✅ Authenticated. PRF key(s) for epoch ${got.map((g) => g[1]).join(", ")} loaded.`);
@@ -1220,7 +1244,7 @@ window.Texcret = {
 (() => {
   const T = window.Texcret; // magic() deletes window.Texcret
   if (typeof document === "undefined" || !document.addEventListener) return;
-  document.addEventListener("visibilitychange", () => { if (document.hidden) T.dropPrfKeys(); });
+  document.addEventListener("visibilitychange", () => { if (document.hidden) T._onHidden(); });
   if (window.addEventListener) window.addEventListener("pagehide", () => T.dropPrfKeys());
 })();
 

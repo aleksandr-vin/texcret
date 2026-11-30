@@ -96,7 +96,9 @@ def _explain(e: BaseException) -> str:
     name = getattr(code, "name", None)
     if name == "DEVICE_INELIGIBLE":
         return texts[E.NO_CREDENTIALS]
-    return " ".join(filter(None, [type(e).__name__, name, str(cause or "")]))
+    if name:
+        return " ".join(filter(None, [name, str(cause or "")]))
+    return f"{type(e).__name__}: {e}"
 
 
 def _devices() -> t.List[t.Any]:
@@ -159,9 +161,10 @@ def read_security_key(
     say: t.Callable[[str], None] = print,
 ) -> t.List[v3.PrfKey]:
     """Epoch keys of this origin's PRF credentials on the plugged-in security key (PIN and touch)."""
-    rp_id = urlparse(origin).hostname
-    if not rp_id:
-        raise PrfError(f"not an origin: {origin!r}")
+    url = urlparse(origin)
+    rp_id = url.hostname
+    if not rp_id or (url.scheme != "https" and rp_id != "localhost"):
+        raise PrfError(f"not an https origin: {origin!r}")
     ask_pin = lru_cache(maxsize=1)(lambda: getpass("Security key PIN: "))  # once for all touches
     keys: t.List[v3.PrfKey] = []
     devices: t.List[t.Any] = []

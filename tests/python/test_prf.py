@@ -172,6 +172,19 @@ def test_v2_opens_with_prf_keys_loaded(v2):
     assert utils.open_blob(base64.b64decode(v["blob_b64"]), [key()], [pw])[1] == base64.b64decode(v["plaintext_b64"])
 
 
+@pytest.mark.parametrize("loaded_password", [[], ["another password"]])
+def test_asking_for_an_epoch_without_its_key_does_not_fall_back_to_the_headers(tmp_path, monkeypatch, loaded_password):
+    f, a = tmp_path / "a.md", key(1)
+    f.write_text("{% texcret %}one{% endtexcret %}")
+    tx_cmd.process_texcret_blocks(f, f, [a], [], pretty=True)
+    f.write_text(f.read_text() + "{% texcret %}two{% endtexcret %}")
+    before = f.read_text()
+    monkeypatch.setattr(tx_cmd, "prep_secrets", lambda *x, **k: ([a], loaded_password))
+    r = runner.invoke(app, ["texcret", str(f), "--in-file", "--epoch", "2"])
+    assert r.exit_code == 13 and "epoch 1, not 2" in r.output.replace("\n", " ")
+    assert f.read_text() == before
+
+
 def test_adding_to_a_header_without_one_of_the_loaded_credentials_warns(tmp_path, monkeypatch):
     f, a, b = tmp_path / "a.md", key(1), key(1, b"cred-two")
     f.write_text("{% texcret %}one{% endtexcret %}")
@@ -333,9 +346,8 @@ def test_too_many_real_epochs_are_capped_with_a_warning(monkeypatch):
     (SoftKey({CRED_OLD: None}), {}, "no PRF credential"),
     (SoftKey({}), {}, "no credential for this origin"),
     (SoftKey({CRED_A: b"A" * 32}, pin_error=CtapError.ERR.PIN_INVALID), {}, "wrong PIN"),
-    (SoftKey({CRED_A: b"A" * 32}, fail=ConnectionFailure("Wrong channel")), {}, "security key: ConnectionFailure"),
-    (SoftKey({CRED_A: b"A" * 32}, fail=RuntimeError("boom")), {}, "security key: RuntimeError"),
-    (SoftKey({CRED_A: b"A" * 32}), {"origin": "http://example.org"}, "security key: "),
+    (SoftKey({CRED_A: b"A" * 32}, fail=ConnectionFailure("Wrong channel")), {}, "security key: ConnectionFailure: Wrong channel"),
+    (SoftKey({CRED_A: b"A" * 32}, fail=RuntimeError("boom")), {}, "security key: RuntimeError: boom"),
     (SoftKey({CRED_A: b"A" * 32}), {"pin": ""}, "security key: "),
 ])
 def test_key_errors_are_prf_errors(monkeypatch, dev, kw, msg):
@@ -348,5 +360,5 @@ def test_device_count_and_origin(monkeypatch):
     monkeypatch.setattr(prf, "_devices", lambda: [])
     with pytest.raises(prf.PrfError, match="0 security keys"):
         prf.read_security_key("https://x.org", {1: None})
-    with pytest.raises(prf.PrfError, match="not an origin"):
+    with pytest.raises(prf.PrfError, match="not an https origin"):
         prf.read_security_key("x.org", {1: None})

@@ -30,6 +30,7 @@ def process_texcret_blocks(
     check_passwords: t.Callable[[t.Sequence[str]], None] = lambda pws: None,
     write_secrets: t.Optional[t.Sequence[v3.Secret]] = None,
     before_new: t.Callable[[], None] = lambda: None,
+    epoch: t.Optional[int] = None,
 ):
     """Encrypt the content inside
 
@@ -49,7 +50,7 @@ def process_texcret_blocks(
 
     write_secrets are the secrets new recipients are made from (default: all of
     storage_secrets, which otherwise only open an existing header). before_new runs
-    before new recipients are made.
+    before new recipients are made. With an epoch, a header for another one is refused.
     """
     if write_secrets is None:
         write_secrets = storage_secrets
@@ -82,12 +83,11 @@ def process_texcret_blocks(
                     fg="yellow",
                 )
             recips = old_header.obj.recipients
-            epochs = {s.epoch for s in write_secrets if isinstance(s, v3.PrfKey)}
             old_epochs = {r.epoch for r in recips if r.epoch is not None}
-            if epochs and old_epochs - epochs:
+            if epoch is not None and old_epochs - {epoch}:
                 raise ValueError(
                     f"its document header is for epoch {', '.join(map(str, sorted(old_epochs)))}, not "
-                    f"{', '.join(map(str, sorted(epochs)))}; detexcret it and texcret it again, or pass --epoch"
+                    f"{epoch}; detexcret it and texcret it again, or pass --epoch"
                 )
             hashes = {r.cred_hash for r in recips if r.epoch is not None}
             left_out = {s.cred_hash for s in write_secrets if isinstance(s, v3.PrfKey)} - hashes
@@ -246,6 +246,7 @@ def texcret(
                 check_passwords=lambda pws: check(tuple(pws)),
                 write_secrets=write_secrets,
                 before_new=before_new,
+                epoch=epoch,
             )
         except ValueError as e:
             typer.secho(f"Skipped {p}: {e}", fg="red")

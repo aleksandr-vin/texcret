@@ -241,6 +241,52 @@ test("keys that arrive while the page is hidden are discarded; a short hide by t
   assert.equal(Texcret._dropped.size, 1);
 });
 
+test("two credentials load together even where the dialog hides the page", async () => {
+  const document = pageDoc();
+  const auth = fakeAuthenticator([{ id: "a", prf: true }, { id: "b", prf: true }]);
+  const real = auth.navigator.credentials.get;
+  auth.navigator.credentials.get = async (o) => {
+    document.hide();
+    setTimeout(document.show, 100);
+    return real(o);
+  };
+  const { Texcret } = load(auth, { document, setTimeout });
+  await Texcret.authenticate();
+  auth.chosen = 1;
+  await Texcret.authenticate();
+  assert.equal(Texcret._prfKeys.length, 2);
+  assert.equal(Texcret.parseV3(await Texcret.encrypt(Texcret.enc.encode("x"), "---")).recipients.length, 2);
+  auth.navigator.credentials.get = async (o) => { document.hide(); return real(o); }; // and never comes back
+  await Texcret.authenticate();
+  assert.equal(Texcret._prfKeys.length, 0);
+  assert.equal(Texcret._dropped.size, 2);
+});
+
+test("a hide while keys are being added leaves none and keeps the refusal", async () => {
+  const document = pageDoc();
+  const auth = fakeAuthenticator([{ id: "a", prf: true }]);
+  const { Texcret } = load(auth, { document, setTimeout });
+  await Texcret.loadPassword(await Texcret.genPassphrase());
+  const add = Texcret._addPrfKey;
+  Texcret._addPrfKey = async function (...a) { await add.apply(this, a); if (a[1] === 1) document.hide(); };
+  await Texcret.authenticate(null, { epochs: [5] });
+  assert.equal(Texcret._prfKeys.length, 0);
+  document.show();
+  assert.equal(await Texcret.encrypt(Texcret.enc.encode("x"), "---"), undefined);
+});
+
+test("a cancelled sign-in after registering still excludes the new credential next time", async () => {
+  const auth = fakeAuthenticator([]);
+  const { Texcret } = load(auth);
+  const real = auth.navigator.credentials.get;
+  auth.navigator.credentials.get = async () => { throw new Error("cancelled"); };
+  await Texcret.registerPrfCredential();
+  auth.navigator.credentials.get = real;
+  await Texcret.registerPrfCredential();
+  const creates = auth.calls.filter(([c]) => c === "create").map(([, o]) => o.excludeCredentials.length);
+  assert.deepEqual(creates, [0, 1]);
+});
+
 test("hiding also forgets document keys", async () => {
   const v = vectorsV3.vectors.find((x) => x.id === "doc-prf");
   const document = pageDoc();

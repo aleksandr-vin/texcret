@@ -57,7 +57,8 @@ header is for another epoch.
 
 Epochs limit what a leaked epoch key opens. They don't protect against a compromised origin: any script
 on it (or on another page with the same RP ID) can ask for any epoch, with one touch, because the
-salts are public.
+salts are public. And a hostile texcret that copies a real credential's hash can use up the 8 epochs
+read at once (the current epoch always gets through).
 
 Pages that call `registerNewCredentialAndLoadSecret` or `authenticateAndLoadSecret` keep working; they
 now do `registerPrfCredential` and `authenticate`.
