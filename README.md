@@ -49,10 +49,15 @@ left out unnoticed. Nothing is stored on the authenticator except the credential
   Google Password Manager and Windows Hello work where the browser and OS support PRF.
 - **Register at least two authenticators, or add a strong password.** Losing all of them loses the
   content.
+- **Security keys in Safari (Mac, iPhone, iPad):** some versions return a wrong PRF key for them
+  ([WebKit bug 311099](https://bugs.webkit.org/show_bug.cgi?id=311099)). The page checks for it on every
+  sign-in and refuses the key, because content encrypted with it could never be opened. Passkeys aren't
+  affected.
 - **NOTE that iOS will share passkeys to your devices via iCloud.**
 
 Keys belong to an *epoch* (`Texcret.epoch`, CLI `--epoch`, default 1), so a later rotation can move to
-new keys. One touch covers two epochs. `texcret texcret` refuses to add blocks to a document whose
+new keys. The first touch covers one epoch, each further
+one two. `texcret texcret` refuses to add blocks to a document whose
 header is for another epoch.
 
 Epochs limit what a leaked epoch key opens. They don't protect against a compromised origin: any script

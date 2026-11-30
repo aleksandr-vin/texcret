@@ -103,8 +103,8 @@ try {
     navigator.credentials.get = (o) => { touches++; return get(o); };
     await Texcret.decretex(nodes);
     return { touches, before, texts: nodes.map((n) => n.nodeValue), left: Texcret._prfKeys.length, logs: __logs };`);
-  assert.deepEqual(dec, { touches: 1, before: 0, texts: ["from chrome", "epoch 7"], left: 0, logs: dec.logs }, dec.logs.join("\n"));
-  console.log("ok  after a reload one sign-in opens both epochs, and the keys are gone afterwards");
+  assert.deepEqual(dec, { touches: 2, before: 0, texts: ["from chrome", "epoch 7"], left: 0, logs: dec.logs }, dec.logs.join("\n"));
+  console.log("ok  after a reload one sign-in (two touches) opens both epochs, and the keys are gone afterwards");
 
   await open("/bridge.html?token=t&lh=" + encodeURIComponent("https://evil.example") + "&epochs=7");
   assert.match(await run(`

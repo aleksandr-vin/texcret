@@ -350,7 +350,8 @@ window.Texcret = {
   },
 
   /* ---- Authentication: PRF keys for the current epoch and the given ones, and a legacy largeBlob
-   * secret if the chosen credential has one. One touch, plus one per two more epochs.
+   * secret if the chosen credential has one. One touch, plus one per two more epochs. The first touch
+   * asks for one epoch twice, to check what the browser returns (see _prfProblem).
    * `epochs`: numbers, or a Map from epochsIn(): after the first touch the credential is known, and
    * epochs the page doesn't use with it are not asked for. `exact`: only `epochs`. */
   async authenticate(onLoaded, { epochs = [], exact = false, keepRaw = false, legacy = true, allowCredentials } = {}) {
@@ -360,10 +361,12 @@ window.Texcret = {
     let blob = null, failed = false, credHash;
     try {
       while (todo.length) {
-        const pair = todo.slice(0, 2);
-        todo = todo.slice(2);
+        const checking = !credHash;
+        const pair = todo.slice(0, checking ? 1 : 2);
+        todo = todo.slice(pair.length);
         const salts = { first: await this.epochSalt(pair[0]) };
-        if (pair.length > 1) salts.second = await this.epochSalt(pair[1]);
+        if (checking) salts.second = salts.first.slice();
+        else if (pair.length > 1) salts.second = await this.epochSalt(pair[1]);
         const publicKey = {
           challenge: this.randBytes(32),
           userVerification: "required",
@@ -377,6 +380,11 @@ window.Texcret = {
         if (ext.largeBlob && ext.largeBlob.blob) blob = ext.largeBlob.blob;
         const results = ext.prf && ext.prf.results;
         if (!results || !results.first) break; // a credential without PRF
+        const problem = this._prfProblem(assertion, results, checking);
+        if (problem) {
+          for (const k of [results.first, results.second]) if (k) new Uint8Array(k).fill(0);
+          throw new Error(problem);
+        }
         credHash = new Uint8Array(await crypto.subtle.digest("SHA-256", assertion.rawId)).slice(0, 8);
         const id = this.hex(credHash);
         this._prfIds.set(id, assertion.rawId);
@@ -414,6 +422,25 @@ window.Texcret = {
     }
     if ((got.length && inFront) || (blob && blob.byteLength)) onLoaded && onLoaded();
     else if (!failed && !got.length) this.log("⚠️ No PRF key and no largeBlob secret from that credential. Register one first.");
+  },
+
+  // Why a PRF result must not be used, or null. Content encrypted with a wrong key could never be opened.
+  // - Some Safari versions return a security key's result without decrypting it (AES-CBC), see
+  //   https://bugs.webkit.org/show_bug.cgi?id=311099. Asked for the same salt twice, the right result is
+  //   two equal keys; the encrypted one isn't.
+  // - Authenticators have a separate PRF without user verification.
+  _prfProblem(assertion, results, checking) {
+    const data = assertion.response && assertion.response.authenticatorData;
+    if (data && !(new Uint8Array(data)[32] & 0x04)) return "the authenticator did not verify you (PIN or biometrics)";
+    const hex = (b) => this.hex(new Uint8Array(b));
+    if (new Uint8Array(results.first).length !== 32) return "the browser returned a malformed PRF key";
+    if (!checking) return null;
+    if (results.second ? hex(results.first) !== hex(results.second) : assertion.authenticatorAttachment !== "platform") {
+      return "this browser doesn't return a usable PRF key for this authenticator (some Safari versions have this bug "
+        + "with security keys). Nothing was loaded, because what it encrypts could never be opened. "
+        + "Update the browser, or use another one or a passkey.";
+    }
+    return null;
   },
 
   // Some platforms hide the page while their passkey dialog is open: give it a moment to come back.
@@ -785,7 +812,7 @@ window.Texcret = {
   // from being tried; if nothing else opens, that failure is thrown.
   async unwrapKeyV3(recipients, pfx, context) {
     const V = this.V3;
-    let failed = null;
+    let failed = null, sameCredential = false;
     for (const [type, cred] of this._credentials()) {
       for (const [i, r] of recipients.entries()) {
         if (!r.supported || r.type !== type) continue;
@@ -809,8 +836,15 @@ window.Texcret = {
           return raw;
         } catch (_) {
           this.dlog("🔁 Wrong secret for recipient; keep trying.");
+          if (type === V.R_PRF && r.epoch === cred.epoch && this.hex(r.credHash) === this.hex(cred.credHash)) {
+            sameCredential = true;
+          }
         }
       }
+    }
+    if (sameCredential) {
+      this.log("⚠️ It is encrypted for the credential you used, but the PRF key this browser got for it doesn't open it: "
+        + "either this browser or the one that encrypted it returned a wrong key, or the texcret was modified.");
     }
     if (failed) throw new Error(`A recipient could not be tried: ${failed.message}`);
     return null;
