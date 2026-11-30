@@ -8,5 +8,5 @@ set -e
 
 key_pem=${KEY_PEM-$(echo $(hostname)*-key.pem)}
 
-python texcrets_cli.py load-secrets \
+uv run python -m texcret.cli load-secrets \
   --origin https://aleksandr.vin --bridge-base-path /texcret --cert ${key_pem%-key.pem}.pem --key ${key_pem}

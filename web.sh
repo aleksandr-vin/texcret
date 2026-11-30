@@ -11,4 +11,4 @@ key_pem=$(echo $(hostname)*-key.pem)
 (sleep 2 && open https://$(hostname) ) &
 
 
-uvicorn web:app --host 0.0.0.0 --port 443 --ssl-keyfile ${key_pem} --ssl-certfile ${key_pem%-key.pem}.pem
+uv run uvicorn web:app --host 0.0.0.0 --port 443 --ssl-keyfile ${key_pem} --ssl-certfile ${key_pem%-key.pem}.pem
