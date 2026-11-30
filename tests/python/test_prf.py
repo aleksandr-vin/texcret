@@ -362,3 +362,27 @@ def test_device_count_and_origin(monkeypatch):
         prf.read_security_key("https://x.org", {1: None})
     with pytest.raises(prf.PrfError, match="not an https origin"):
         prf.read_security_key("x.org", {1: None})
+
+
+def test_prf_check_tool_tells_a_browser_that_hashes_twice(monkeypatch):
+    import importlib.util
+
+    from conftest import ROOT
+
+    spec = importlib.util.spec_from_file_location("prf_check", ROOT / "tools" / "prf_check.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    said = []
+    tool.main("https://example.org", [SoftKey({CRED_A: b"A" * 32})], pin="1234", say=said.append)
+
+    def h(x):
+        return sha256(b"WebAuthn PRF\0" + x)
+
+    def line(label):
+        return next(x for x in said[said.index(label) :] if x.startswith("  cred="))
+
+    for label, salt in (("correct (WebAuthn PRF):", h), ("if it hashed twice:", lambda s: h(h(s)))):
+        a, b = (tool.fp(hmac.digest(b"A" * 32, salt(s), "sha256")) for s in (tool.A, tool.B))
+        assert f"A={a} B={b}" in line(label)
+    page = (ROOT / "public" / "prf-check.html").read_text(encoding="utf-8")
+    assert '"texcret/diag/" + n' in page and tool.A == sha256(b"texcret/diag/A")

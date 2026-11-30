@@ -2,7 +2,7 @@
 // tests/browser/prf.mjs runs the same flow in Chrome with a virtual authenticator.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createCipheriv, createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { loadTexcret, useCredentials, vectorsV3, b64ToU8 } from "./harness.mjs";
 
 const sha = (...parts) => {
@@ -121,7 +121,7 @@ test("keys are non-extractable and raw bytes are kept only when asked (bridge)",
   assert.deepEqual(Buffer.from(B._prfKeys[0].raw), Buffer.from(auth.kek("a", 1)));
 });
 
-test("one epoch on the first touch, then two per touch; later touches stay with the same credential; many epochs are capped", async () => {
+test("two epochs per touch; later touches stay with the same credential; many epochs are capped", async () => {
   const auth = fakeAuthenticator([{ id: "a", prf: true }, { id: "b", prf: true }]);
   const { Texcret, logs } = load(auth);
   await Texcret.authenticate(null, { epochs: [2, 3] });
@@ -131,7 +131,7 @@ test("one epoch on the first touch, then two per touch; later touches stay with 
   assert.deepEqual(Texcret._prfKeys.map((k) => k.epoch), [1, 2, 3]);
   auth.calls.length = 0;
   await Texcret.authenticate(null, { epochs: Array.from({ length: 100 }, (_, i) => i + 10) });
-  assert.equal(gets(auth).length, 5);
+  assert.equal(gets(auth).length, 4);
   assert.ok(logs.some((l) => /9\d epoch\(s\) skipped; at most 8/.test(l)), logs.join("\n"));
 });
 
@@ -177,7 +177,7 @@ test("decretex authenticates for the page's epochs, opens PRF documents, and for
   const node = { nodeValue: out, parentElement: { style: {} } };
   await Texcret.decretex([node]);
   assert.equal(node.nodeValue, "epoch five");
-  assert.equal(gets(auth).length, 2, "epoch 1 (checked), then epoch 5");
+  assert.equal(gets(auth).length, 1, "epochs 1 and 5 in one touch");
   assert.equal(Texcret._prfKeys.length, 0);
 
   const page2 = load(auth).Texcret; // a key for epoch 1 is loaded already: only the missing epoch is asked for
@@ -187,7 +187,7 @@ test("decretex authenticates for the page's epochs, opens PRF documents, and for
   await page2.decretex([node2]);
   assert.equal(gets(auth).length, 1);
   assert.deepEqual(Buffer.from(gets(auth)[0].extensions.prf.eval.first), Buffer.from(sha("texcret/epoch/5")));
-  assert.deepEqual(gets(auth)[0].extensions.prf.eval.second, gets(auth)[0].extensions.prf.eval.first);
+  assert.equal(gets(auth)[0].extensions.prf.eval.second, undefined);
   assert.equal(node2.nodeValue, "epoch five");
 });
 
@@ -378,47 +378,21 @@ test("cancelling a later touch keeps the epochs already read", async () => {
   const auth = fakeAuthenticator([{ id: "a", prf: true }]);
   const real = auth.navigator.credentials.get;
   let n = 0;
-  auth.navigator.credentials.get = async (o) => { if (++n === 3) throw new Error("cancelled"); return real(o); };
+  auth.navigator.credentials.get = async (o) => { if (++n === 2) throw new Error("cancelled"); return real(o); };
   const { Texcret, logs } = load(auth);
-  await Texcret.authenticate(null, { epochs: [2, 3, 4] });
-  assert.deepEqual(Texcret._prfKeys.map((k) => k.epoch), [1, 2, 3]);
+  await Texcret.authenticate(null, { epochs: [2, 3] });
+  assert.deepEqual(Texcret._prfKeys.map((k) => k.epoch), [1, 2]);
   assert.ok(logs.some((l) => l.includes("cancelled")));
 });
 
 // ---- wrong PRF results ----
 
-// What the WebKit bug describes: the authenticator's AES-256-CBC answer, undecrypted.
-// CTAP PIN protocol 1 has a zero IV, protocol 2 sends a random one in front.
-const undecrypted = (protocol) => ({ first, second }) => {
-  const iv = protocol === 2 ? randomBytes(16) : Buffer.alloc(16);
-  const c = createCipheriv("aes-256-cbc", randomBytes(32), iv).setAutoPadding(false);
-  const ct = Buffer.concat([...(protocol === 2 ? [iv] : []), c.update(Buffer.concat([Buffer.from(first), Buffer.from(second)]))]);
-  const ab = (b) => Uint8Array.from(b).buffer;
-  return { first: ab(ct.subarray(0, 32)), second: ab(ct.subarray(32, 64)) };
-};
-
-for (const [name, opts] of [
-  ["undecrypted, PIN protocol 1", { mangle: undecrypted(1) }],
-  ["undecrypted, PIN protocol 2", { mangle: undecrypted(2) }],
-  ["no second result from a security key", { mangle: ({ first }) => ({ first }), attachment: "cross-platform" }],
-  ["short result", { mangle: () => ({ first: new ArrayBuffer(16), second: new ArrayBuffer(16) }) }],
-]) {
-  test(`a wrong PRF result is refused on sign-in and on registration: ${name}`, async () => {
-    const auth = fakeAuthenticator([{ id: "key", prf: true }], opts);
-    const { Texcret, logs } = load(auth);
-    await Texcret.authenticate(() => assert.fail("loaded"));
-    await Texcret.registerPrfCredential(() => assert.fail("loaded"));
-    assert.equal(Texcret._prfKeys.length, 0);
-    assert.ok(logs.some((l) => /usable PRF key|malformed PRF key/.test(l)), logs.join("\n"));
-    assert.ok(!logs.some((l) => l.includes("Register one first")));
-  });
-}
-
-test("a platform passkey that gives only one result is fine", async () => {
-  const auth = fakeAuthenticator([{ id: "a", prf: true }], { mangle: ({ first }) => ({ first }), attachment: "platform" });
-  const { Texcret } = load(auth);
-  await Texcret.authenticate();
-  assert.equal(Texcret._prfKeys.length, 1);
+test("a malformed PRF result is refused", async () => {
+  const auth = fakeAuthenticator([{ id: "key", prf: true }], { mangle: () => ({ first: new ArrayBuffer(16) }) });
+  const { Texcret, logs } = load(auth);
+  await Texcret.authenticate(() => assert.fail("loaded"));
+  assert.equal(Texcret._prfKeys.length, 0);
+  assert.ok(logs.some((l) => l.includes("malformed PRF key")));
 });
 
 test("a result without user verification is refused (it is another PRF)", async () => {

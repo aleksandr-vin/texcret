@@ -49,15 +49,11 @@ left out unnoticed. Nothing is stored on the authenticator except the credential
   Google Password Manager and Windows Hello work where the browser and OS support PRF.
 - **Register at least two authenticators, or add a strong password.** Losing all of them loses the
   content.
-- **Security keys in Safari (Mac, iPhone, iPad):** some versions return a wrong PRF key for them
-  ([WebKit bug 311099](https://bugs.webkit.org/show_bug.cgi?id=311099)). The page checks for it on every
-  sign-in and refuses the key, because content encrypted with it could never be opened. Passkeys aren't
-  affected.
+- **Some browsers compute a wrong key for security keys**, see below. Passkeys aren't affected.
 - **NOTE that iOS will share passkeys to your devices via iCloud.**
 
 Keys belong to an *epoch* (`Texcret.epoch`, CLI `--epoch`, default 1), so a later rotation can move to
-new keys. The first touch covers one epoch, each further
-one two. `texcret texcret` refuses to add blocks to a document whose
+new keys. One touch covers two epochs. `texcret texcret` refuses to add blocks to a document whose
 header is for another epoch.
 
 Epochs limit what a leaked epoch key opens. They don't protect against a compromised origin: any script
@@ -67,6 +63,25 @@ read at once (the current epoch always gets through).
 
 Pages that call `registerNewCredentialAndLoadSecret` or `authenticateAndLoadSecret` keep working; they
 now do `registerPrfCredential` and `authenticate`.
+
+#### Browsers that get security keys wrong
+
+Orion 1.1.4 on macOS hashes the PRF salt twice for security keys (measured 2026-12-01 with a YubiKey 5
+NFC). The result is stable, so Orion opens what it encrypted itself, but that text doesn't open with the
+same key in other browsers or the CLI, and theirs doesn't open in Orion. A page can't detect this. Chrome
+158 on macOS, and Safari 26.6.1 and Orion on iOS, were correct; Safari on macOS wasn't measured. An older bug of this kind in Safari is [WebKit
+311099](https://bugs.webkit.org/show_bug.cgi?id=311099).
+
+So before you encrypt with a security key in a browser, check it once against the CLI's library:
+
+1. Register a PRF credential on the key, open `prf-check.html` on the same site, and press 1 to 4.
+2. From a checkout of this repo, with the key plugged in over USB:
+   `uv run python tools/prf_check.py https://<host>`
+3. Lines 1, 3 and 4 must show the same fingerprints as the "correct" line for the same `cred`, and line
+   2 the same two swapped.
+
+Both use test salts and print short fingerprints, never real keys. To rescue text written by such a
+browser, open it there (or with another recipient) and encrypt it again elsewhere.
 
 #### Coming from largeBlob
 
