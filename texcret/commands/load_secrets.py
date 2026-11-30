@@ -147,6 +147,9 @@ def load_secrets(
     epoch: t.List[int] = typer.Option([prf.DEFAULT_EPOCH], min=0, max=2**32 - 1, help="Epoch(s) to load PRF keys for"),
 ):
     """Load secrets through the bridge interface."""
+    epoch = list(dict.fromkeys(epoch))
+    if len(epoch) > prf.MAX_EPOCHS:
+        raise typer.BadParameter(f"at most {prf.MAX_EPOCHS} epochs at once")
     bridge_base_url = origin + bridge_base_path
     timeout = timedelta(minutes=timeout)
     sec = platform_read_secret(

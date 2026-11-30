@@ -31,8 +31,8 @@ for (const v of SEALED) {
       const crypto = replayCrypto(v.random_hex);
       const { Texcret } = loadTexcret({ crypto, argon2: argon2Of(v) });
       await useCredentials(Texcret, v.credentials);
-      Texcret.legacyLargeBlobWrite = true; // the vectors cover largeBlob writing; encrypt() itself no longer does it
-      if (v.id === "sealed-prf-mixed") Texcret._writeCredentials = Texcret._credentials; // two epochs in one blob
+      // the vectors also cover what encrypt() itself no longer writes: largeBlob, two epochs in one blob
+      Texcret._writeCredentials = Texcret._credentials;
       const out = await Texcret.encrypt(b64ToU8(v.plaintext_b64), v.name);
       assert.ok(out, "encrypt returned nothing");
       assert.equal(crypto.remaining(), 0, "not all replayed randomness was consumed");

@@ -29,6 +29,7 @@ def process_texcret_blocks(
     per_block: bool = False,
     check_passwords: t.Callable[[t.Sequence[str]], None] = lambda pws: None,
     write_secrets: t.Optional[t.Sequence[v3.Secret]] = None,
+    before_new: t.Callable[[], None] = lambda: None,
 ):
     """Encrypt the content inside
 
@@ -47,7 +48,8 @@ def process_texcret_blocks(
     them, or when a header is reused only the ones that open it); it raises to stop.
 
     write_secrets are the secrets new recipients are made from (default: all of
-    storage_secrets, which otherwise only open an existing header).
+    storage_secrets, which otherwise only open an existing header). before_new runs
+    before new recipients are made.
     """
     if write_secrets is None:
         write_secrets = storage_secrets
@@ -79,6 +81,22 @@ def process_texcret_blocks(
                     "detexcret it and texcret it again.",
                     fg="yellow",
                 )
+            recips = old_header.obj.recipients
+            epochs = {s.epoch for s in write_secrets if isinstance(s, v3.PrfKey)}
+            old_epochs = {r.epoch for r in recips if r.epoch is not None}
+            if epochs and old_epochs - epochs:
+                raise ValueError(
+                    f"its document header is for epoch {', '.join(map(str, sorted(old_epochs)))}, not "
+                    f"{', '.join(map(str, sorted(epochs)))}; detexcret it and texcret it again, or pass --epoch"
+                )
+            hashes = {r.cred_hash for r in recips if r.epoch is not None}
+            left_out = {s.cred_hash for s in write_secrets if isinstance(s, v3.PrfKey)} - hashes
+            if left_out:
+                typer.secho(
+                    f"WARNING: {len(left_out)} loaded credential(s) are not in {in_path}'s document header and "
+                    "will NOT open the new blocks. To add them, detexcret the file and texcret it again.",
+                    fg="red",
+                )
             check_passwords([p for p in used_passwords if opens(old_header.obj, p)])
             if any(isinstance(r.kdf, v3.Pbkdf2) for r in old_header.obj.recipients):
                 typer.secho(
@@ -89,9 +107,11 @@ def process_texcret_blocks(
                 )
         else:
             check_passwords(used_passwords)
+            before_new()
             doc = v3.Doc.new(write_secrets, used_passwords)
     else:
         check_passwords(used_passwords)
+        before_new()
     new_ids = set()
 
     def repl(match: re.Match):
@@ -186,7 +206,10 @@ def texcret(
         return
 
     # an existing header may need other epochs than the current one to open
-    epochs = {epoch} | prf.epochs_in(f.blob for p in action_paths for f in blocks.scan(p.read_text()) if f.is_header)
+    epochs: prf.Epochs = {epoch: None}
+    if security_key:
+        texts = [p.read_text(encoding="utf-8") for p in action_paths]
+        epochs = {**prf.epochs_in(f.blob for x in texts for f in blocks.scan(x) if f.is_header), epoch: None}
     (storage_secrets, used_passwords) = prep_secrets(
         origin,
         password,
@@ -197,7 +220,11 @@ def texcret(
         security_key=security_key,
         epochs=epochs,
     )
-    write_secrets = prf.writers(storage_secrets, epoch, warn=lambda m: typer.secho(m, fg="red"))
+    write_secrets = prf.writers(storage_secrets, epoch)
+
+    @lru_cache(maxsize=1)
+    def before_new():  # only says who is left out when new recipients are made
+        prf.writers(storage_secrets, epoch, warn=lambda m: typer.secho(m, fg="red"))
 
     @lru_cache(maxsize=None)  # each set of passwords once per run
     def check(pws: t.Tuple[str, ...]):
@@ -218,6 +245,7 @@ def texcret(
                 p, dst, storage_secrets, used_passwords, pretty=pretty, per_block=per_block,
                 check_passwords=lambda pws: check(tuple(pws)),
                 write_secrets=write_secrets,
+                before_new=before_new,
             )
         except ValueError as e:
             typer.secho(f"Skipped {p}: {e}", fg="red")

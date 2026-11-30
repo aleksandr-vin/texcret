@@ -44,7 +44,7 @@ def test_load_secrets_does_not_print_storage(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(load_cmd, "platform_read_secret", lambda *a, **k: storage)
     monkeypatch.setattr(load_cmd, "save_state", lambda *a, **k: None)
     load_cmd.load_secrets(
-        cert=tmp_path, key=tmp_path, port=8443, origin="https://example.com", bridge_base_path="", timeout=0.01
+        cert=tmp_path, key=tmp_path, port=8443, origin="https://example.com", bridge_base_path="", epoch=[1], timeout=0.01
     )
     out = capsys.readouterr().out
     assert "secrets loaded" in out

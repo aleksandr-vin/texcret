@@ -91,7 +91,7 @@ wrapKey = HKDF(ikm = KEK_N, salt, info = "texcret/v3/prf-wrap", 32)
 `SHA-256("WebAuthn PRF" | 0x00 | input)`), so a browser and a CTAP client get the same key from the
 same credential and RP ID. `epoch` tells the reader which `N` to evaluate. `credHash` is the first 8
 bytes of SHA-256(credential ID): a hint for tools, not used to decide what opens. Readers evaluate at
-most 8 epochs at once; writers use one, the current epoch (default 1).
+most 8 epochs at once, and may skip epochs whose recipients all name other credentials; writers use one, the current epoch (default 1).
 
 A recipient of an unknown type, or a password recipient with an unknown KDF, is skipped (forward
 compatibility). The `len` field lets readers skip it. A known type whose body has the wrong length

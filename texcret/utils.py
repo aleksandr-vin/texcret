@@ -235,7 +235,7 @@ def prep_secrets(
     allow_external_password_cache: bool,
     reset_external_cache: bool,
     security_key: bool = False,
-    epochs: t.Iterable[int] = (prf.DEFAULT_EPOCH,),
+    epochs: prf.Epochs = {prf.DEFAULT_EPOCH: None},
 ):
     pwds: t.List[str] = []
     for i, p in enumerate(password or [], start=1):
@@ -266,17 +266,24 @@ def prep_secrets(
             "[blue](It could be that a password obtained from cache was wrong or outdated, "
             "try resetting the cache with [cyan bold]--reset-external-cache[/cyan bold])[/blue]"
         )
-    if storage == {} and force_secrets and not security_key:
+    # --security-key needs no storage, but storage that exists and doesn't open (a mistyped password)
+    # still stops: its recipients would silently be left out.
+    nothing_stored = not list_state_secrets(origin)
+    if storage == {} and force_secrets and not (security_key and nothing_stored):
         typer.secho("Can't proceed without secrets.", fg="red")
         raise typer.Abort(11)
     storage_secrets = [
         base64.decodebytes(s.encode(encoding="utf-8"))
         for s in storage.get("secretsB64", [])
     ]
-    storage_secrets += [
-        v3.PrfKey(base64.b64decode(k["credHashB64"]), k["epoch"], base64.b64decode(k["keyB64"]))
-        for k in storage.get("prf", [])
-    ]
+    try:
+        storage_secrets += [
+            v3.PrfKey(base64.b64decode(k["credHashB64"]), k["epoch"], base64.b64decode(k["keyB64"]))
+            for k in storage.get("prf", [])
+        ]
+    except (ValueError, TypeError, KeyError):
+        typer.secho("The stored PRF keys are damaged; load the secrets again.", fg="red")
+        raise typer.Exit(11) from None
     if security_key:
         try:
             storage_secrets += prf.read_security_key(origin, epochs)

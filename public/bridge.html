@@ -89,6 +89,7 @@
   <p>
     <button id="gen-pass" type="button">Generate passphrase</button>
     <button id="forget-pass" type="button">Forget passwords</button>
+    <button id="forget-all" type="button">Forget everything</button>
     <span id="pass-strength" class="muted"></span>
   </p>
 </div>
@@ -146,12 +147,26 @@
 
   const q = new URLSearchParams(location.search);
   const token = q.get('token'); // from CLI
-  const localhost = q.get('lh') || 'https://localhost:8443'; // from CLI
+  const localhost = localOnly(q.get('lh') || 'https://localhost:8443'); // from CLI
 
-  const epochs = (q.get('epochs') || '').split(',').filter((e) => /^\d{1,10}$/.test(e)).map(Number); // from CLI
+  // Keys are only ever sent to this computer, whatever the link says.
+  function localOnly(lh) {
+    try {
+      const u = new URL(lh);
+      if (u.protocol === "https:" && ["localhost", "127.0.0.1"].includes(u.hostname)) return u.origin;
+    } catch (_) { /* not a URL */ }
+    return null;
+  }
+
+  const epochs = (q.get('epochs') || '').split(',').filter((e) => /^\d{1,10}$/.test(e)).map(Number).filter((e) => e <= 0xffffffff); // from CLI
 
   async function init() {
     Texcret.log = log;
+
+    if (epochs.length) Texcret.epoch = epochs[0];
+    log(localhost
+      ? `ℹ️ Will load PRF keys for epoch ${epochs.join(", ") || Texcret.epoch} and send them to ${localhost}`
+      : "❌ This link doesn't point to a local texcret CLI; nothing will be sent.");
 
     Texcret.setRPName("Tex(t Se)cret");
 
@@ -164,11 +179,11 @@
 
     async function doRegister() {
       Texcret.setUser($("#user-email").value, $("#user-name").value);
-      await Texcret.registerPrfCredential(showLoaded, { keepRaw: true, epochs });
+      await Texcret.registerPrfCredential(showLoaded, { keepRaw: true, epochs, exact: true });
     }
 
     async function doAuthenticate() {
-      await Texcret.authenticate(showLoaded, { keepRaw: true, epochs });
+      await Texcret.authenticate(showLoaded, { keepRaw: true, epochs, exact: true });
     }
 
     async function doLoadPassword() {
@@ -185,6 +200,14 @@
 
     async function doSendToCLI() {
       try {
+        if (!localhost) {
+          log("❌ This link doesn't point to a local texcret CLI; nothing was sent.");
+          return;
+        }
+        if (Texcret._dropped.size) {
+          log("❌ PRF keys were removed when the page was hidden. Authenticate again (or forget everything) before sending.");
+          return;
+        }
         if (Texcret._passwords.length === 0) {
           log("❌ Load a password first: the CLI opens what is sent with a password.");
           return;
@@ -194,7 +217,7 @@
           { credHashB64: Texcret.b64(k.credHash), epoch: k.epoch, keyB64: Texcret.b64(k.raw) }
         ));
         const data = Texcret.enc.encode(JSON.stringify({ secretsB64: Texcret._secretsB64, passwords: Texcret._passwords, prf }));
-        const out = await Texcret.encrypt(data, "secretsB64");
+        const out = await Texcret.encrypt(data, "secretsB64", { passwordsOnly: true });
         if (!out) {
           log("❌ Nothing was sent (see above).");
           return;
@@ -222,6 +245,11 @@
     Texcret.wirePasswordUi({
       password: $("#password"), confirm: $("#confirm"), button: $("#gen-pass"), output: $("#pass-strength"),
     });
+    $("#forget-all").onclick = () => {
+      Texcret.cleanSecrets();
+      $("#password").value = $("#confirm").value = $("#pass-strength").textContent = "";
+      showLoaded();
+    };
     $("#forget-pass").onclick = () => {
       Texcret.clearPasswords();
       $("#password").value = $("#confirm").value = $("#pass-strength").textContent = "";

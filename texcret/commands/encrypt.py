@@ -42,7 +42,7 @@ def encrypt(
         allow_external_password_cache=allow_external_password_cache,
         reset_external_cache=reset_external_cache,
         security_key=security_key,
-        epochs=[epoch],
+        epochs={epoch: None},
     )
     write_secrets = prf.writers(storage_secrets, epoch, warn=lambda m: typer.secho(m, fg="red"))
 

@@ -32,11 +32,13 @@ window.Texcret = {
   hex(u8) { return Array.from(u8, (b) => b.toString(16).padStart(2, "0")).join(""); },
   randBytes(n) { const a = new Uint8Array(n); crypto.getRandomValues(a); return a; },
 
-  _secretsB64: [], // legacy largeBlob secrets, loaded on authenticate; read-only (see legacyLargeBlobWrite)
+  _secretsB64: [], // legacy largeBlob secrets, loaded on authenticate; decrypt only
   _prfKeys: [], // epoch keys, loaded on authenticate: { credHash, epoch, key (HKDF CryptoKey), raw? }
   epoch: 1, // the epoch encrypt() uses
   MAX_EPOCHS: 8, // at most this many epochs per page (two per touch)
-  legacyLargeBlobWrite: false, // encrypt() leaves largeBlob secrets out; only tests turn this on
+  _dropped: new Set(), // credential hashes whose keys were removed when the page was hidden
+  _prfIds: new Map(), // credential hash -> raw id, of PRF credentials seen on this page
+  _busy: 0, // decretex() is using document keys
   _passwords: [], // loaded by loadPassword() call
   _docs: new Map(), // unlocked v3 document headers: docId hex -> { key, blockIds, header }
 
@@ -223,13 +225,21 @@ window.Texcret = {
   },
 
   // PRF keys don't outlive the page being in front (called on visibilitychange / pagehide).
+  // encrypt() then refuses until they are back (or forgotten): it would leave their owners out.
   dropPrfKeys() {
+    if (!this._busy) this._docs = new Map();
     if (this._prfKeys.length === 0) return;
+    for (const k of this._prfKeys) {
+      this._dropped.add(this.hex(k.credHash));
+      if (k.raw) k.raw.fill(0);
+    }
     this._prfKeys = [];
     this.log("🔐 PRF keys removed (the page was hidden). Authenticate again to go on.");
   },
 
   cleanSecrets() {
+    this._dropped.clear();
+    for (const k of this._prfKeys) if (k.raw) k.raw.fill(0);
     if (this._loaded() > 0 || this._docs.size > 0) {
       this._secretsB64 = [];
       this._prfKeys = [];
@@ -240,32 +250,44 @@ window.Texcret = {
   },
 
   // ---- WebAuthn PRF (#5): KEK_N = PRF(credential, SHA-256("texcret/epoch/" || N))
+  _checkEpoch(epoch) {
+    if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff) throw new Error(`Bad epoch ${epoch}`);
+  },
+
   async epochSalt(epoch) {
+    this._checkEpoch(epoch);
     return new Uint8Array(await crypto.subtle.digest("SHA-256", this.enc.encode(`texcret/epoch/${epoch}`)));
   },
 
   async _addPrfKey(credHash, epoch, raw, keepRaw = false) {
-    const key = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey"]);
+    this._checkEpoch(epoch);
     const id = this.hex(credHash);
+    const key = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey"]);
+    this._dropped.delete(id);
     this._prfKeys = this._prfKeys.filter((k) => this.hex(k.credHash) !== id || k.epoch !== epoch);
     this._prfKeys.push({ credHash, epoch, key, ...(keepRaw ? { raw: raw.slice() } : {}) });
     raw.fill(0);
   },
 
-  // Epochs of the PRF recipients in a list of texcrets (base64 or bytes); anything unreadable is skipped.
+  // Epochs of the PRF recipients in a list of texcrets (base64 or bytes), as epoch -> hashes of the
+  // credentials that use it; anything unreadable is skipped.
   epochsIn(texcrets) {
-    const out = new Set();
+    const out = new Map();
     for (const t of texcrets) {
       try {
         const obj = this.parseV3(typeof t === "string" ? new Uint8Array(this.ubuf(t)) : t);
-        for (const r of obj.recipients || []) if (r.supported && r.type === this.V3.R_PRF) out.add(r.epoch);
+        for (const r of obj.recipients || []) {
+          if (!r.supported || r.type !== this.V3.R_PRF) continue;
+          if (!out.has(r.epoch)) out.set(r.epoch, new Set());
+          out.get(r.epoch).add(this.hex(r.credHash));
+        }
       } catch (_) { /* not a v3 object */ }
     }
     return out;
   },
 
   // Create a credential with PRF and load its key for the current epoch.
-  async registerPrfCredential(onLoaded, { keepRaw = false, epochs = [] } = {}) {
+  async registerPrfCredential(onLoaded, { keepRaw = false, epochs = [], exact = false } = {}) {
     if (!this.rp || !this.user) {
       this.log("❌ Registration impossible, set RP and user first.");
       return;
@@ -275,7 +297,10 @@ window.Texcret = {
         publicKey: {
           challenge: this.randBytes(32),
           rp: this.rp,
-          user: this.user,
+          // Always a new user ID: registering again with the same one would replace the credential,
+          // and with it the key to everything encrypted so far.
+          user: { ...this.user, id: this.randBytes(16) },
+          excludeCredentials: [...this._prfIds.values()].map((id) => ({ type: "public-key", id })),
           pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
           authenticatorSelection: {
             residentKey: "required",
@@ -296,26 +321,29 @@ window.Texcret = {
       this.log("✅ Registered a PRF credential. Register a second authenticator too, or add a strong password: "
         + "losing all of them loses the content.");
       await this.authenticate(onLoaded, {
-        keepRaw, epochs, legacy: false, allowCredentials: [{ type: "public-key", id: cred.rawId }],
+        keepRaw, epochs, exact, legacy: false, allowCredentials: [{ type: "public-key", id: cred.rawId }],
       });
     } catch (e) {
-      this.log("❌ Registration failed:", e.message); console.error(e);
+      this.log(e.name === "InvalidStateError"
+        ? "❌ This authenticator already has a PRF credential for this page; use Authenticate, or another authenticator."
+        : "❌ Registration failed: " + e.message);
+      console.error(e);
     }
   },
 
-  /* ---- Authentication: PRF keys for the given epochs (default: the current one), and a legacy
-   * largeBlob secret if the chosen credential has one. One touch, plus one per two more epochs. */
-  async authenticate(onLoaded, { epochs = [], keepRaw = false, legacy = true, allowCredentials } = {}) {
-    let wanted = [...new Set([this.epoch, ...epochs])];
-    if (wanted.length > this.MAX_EPOCHS) {
-      this.log(`⚠️ ${wanted.length} epochs on this page; only ${this.MAX_EPOCHS} are tried.`);
-      wanted = wanted.slice(0, this.MAX_EPOCHS);
-    }
+  /* ---- Authentication: PRF keys for the current epoch and the given ones, and a legacy largeBlob
+   * secret if the chosen credential has one. One touch, plus one per two more epochs.
+   * `epochs`: numbers, or a Map from epochsIn(): after the first touch the credential is known, and
+   * epochs the page doesn't use with it are not asked for. `exact`: only `epochs`. */
+  async authenticate(onLoaded, { epochs = [], exact = false, keepRaw = false, legacy = true, allowCredentials } = {}) {
+    const users = epochs instanceof Map ? epochs : new Map([...epochs].map((e) => [e, null]));
+    let todo = [...new Set([...(exact && users.size ? [] : [this.epoch]), ...users.keys()])];
     const got = []; // added at the end: the page may be hidden while the dialogs are open
-    let blob = null;
+    let blob = null, failed = false, credHash;
     try {
-      for (let i = 0; i < wanted.length; i += 2) {
-        const pair = wanted.slice(i, i + 2);
+      while (todo.length) {
+        const pair = todo.slice(0, 2);
+        todo = todo.slice(2);
         const salts = { first: await this.epochSalt(pair[0]) };
         if (pair.length > 1) salts.second = await this.epochSalt(pair[1]);
         const publicKey = {
@@ -325,32 +353,59 @@ window.Texcret = {
           extensions: { prf: { eval: salts } },
         };
         if (allowCredentials) publicKey.allowCredentials = allowCredentials;
-        if (legacy && i === 0) publicKey.extensions.largeBlob = { read: true };
+        if (legacy && !credHash) publicKey.extensions.largeBlob = { read: true };
         const assertion = await navigator.credentials.get({ publicKey });
         const ext = assertion.getClientExtensionResults() || {};
-        if (i === 0 && ext.largeBlob && ext.largeBlob.blob) blob = ext.largeBlob.blob;
+        if (ext.largeBlob && ext.largeBlob.blob) blob = ext.largeBlob.blob;
         const results = ext.prf && ext.prf.results;
         if (!results || !results.first) break; // a credential without PRF
-        const credHash = new Uint8Array(await crypto.subtle.digest("SHA-256", assertion.rawId)).slice(0, 8);
+        credHash = new Uint8Array(await crypto.subtle.digest("SHA-256", assertion.rawId)).slice(0, 8);
+        const id = this.hex(credHash);
+        this._prfIds.set(id, assertion.rawId);
         got.push([credHash, pair[0], results.first]);
         if (pair.length > 1 && results.second) got.push([credHash, pair[1], results.second]);
         allowCredentials = [{ type: "public-key", id: assertion.rawId }]; // the same one for the other epochs
+        todo = todo.filter((e) => !users.get(e) || users.get(e).has(id));
+        const room = this.MAX_EPOCHS - got.length;
+        if (todo.length > room) {
+          this.log(`⚠️ ${todo.length - room} epoch(s) skipped; at most ${this.MAX_EPOCHS} are read at once.`);
+          todo = todo.slice(0, room);
+        }
       }
     } catch (e) {
+      failed = true;
       this.log("❌ Authentication failed:", e.message); console.error(e);
     }
-    for (const [credHash, epoch, raw] of got) await this._addPrfKey(credHash, epoch, new Uint8Array(raw), keepRaw);
-    if (got.length) this.log(`✅ Authenticated. PRF key(s) for epoch ${got.map((g) => g[1]).join(", ")} loaded.`);
+    const inFront = await this._untilVisible();
+    for (const [hash, epoch, raw] of got) {
+      if (inFront) await this._addPrfKey(hash, epoch, new Uint8Array(raw), keepRaw);
+      else { new Uint8Array(raw).fill(0); this._dropped.add(this.hex(hash)); }
+    }
+    if (got.length && !inFront) this.log("🔐 PRF keys discarded (the page is hidden). Authenticate again to go on.");
+    else if (got.length) this.log(`✅ Authenticated. PRF key(s) for epoch ${got.map((g) => g[1]).join(", ")} loaded.`);
     if (blob && blob.byteLength) {
       const b64 = this.b64(blob);
       if (!this._secretsB64.includes(b64)) this._secretsB64.push(b64);
       this.log("✅ Authenticated. Read a legacy largeBlob secret (" + blob.byteLength + " bytes, decrypt only).");
     }
-    if (got.length || (blob && blob.byteLength)) onLoaded && onLoaded();
-    else this.log("⚠️ No PRF key and no largeBlob secret from that credential. Register one first.");
+    if ((got.length && inFront) || (blob && blob.byteLength)) onLoaded && onLoaded();
+    else if (!failed && !got.length) this.log("⚠️ No PRF key and no largeBlob secret from that credential. Register one first.");
   },
 
-  // Name used before #5, kept for pages that call it.
+  // Some platforms hide the page while their passkey dialog is open: give it a moment to come back.
+  async _untilVisible(ms = 2000) {
+    if (typeof document === "undefined") return true;
+    for (const end = Date.now() + ms; document.hidden && Date.now() < end;) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return !document.hidden;
+  },
+
+  // Names used before #5, kept for pages that call them.
+  async registerNewCredentialAndLoadSecret(onSecretLoaded) {
+    return this.registerPrfCredential(onSecretLoaded);
+  },
+
   async authenticateAndLoadSecret(onSecretLoaded) {
     return this.authenticate(onSecretLoaded);
   },
@@ -637,11 +692,16 @@ window.Texcret = {
   },
 
   // What encrypt() writes for: PRF keys of the current epoch and passwords.
-  _writeCredentials() {
+  _writeCredentials({ passwordsOnly = false } = {}) {
     const V = this.V3;
-    const out = this._credentials().filter(([type, c]) =>
-      type === V.R_SECRET ? this.legacyLargeBlobWrite : type !== V.R_PRF || c.epoch === this.epoch);
-    if (this._secretsB64.length && !this.legacyLargeBlobWrite) {
+    const all = this._credentials();
+    if (passwordsOnly) return all.filter(([type]) => type === V.R_PASSWORD);
+    this._checkEpoch(this.epoch);
+    if (this._dropped.size) {
+      throw new Error(`the PRF keys of ${this._dropped.size} credential(s) were removed when the page was hidden. `
+        + "Authenticate with them again, or forget everything, so that nobody is left out unnoticed");
+    }
+    if (this._secretsB64.length) {
       this.log("⚠️ largeBlob secrets are read-only now and will NOT open what is encrypted here. "
         + "Register a PRF credential.");
     }
@@ -650,7 +710,7 @@ window.Texcret = {
     if ([...ids(this._prfKeys)].some((id) => !have.has(id))) {
       this.log(`⚠️ A loaded credential has no key for epoch ${this.epoch} and will NOT open what is encrypted here.`);
     }
-    return out;
+    return all.filter(([type, c]) => type === V.R_PASSWORD || (type === V.R_PRF && c.epoch === this.epoch));
   },
 
   _wrapKey(type, cred, salt) {
@@ -799,14 +859,15 @@ window.Texcret = {
   },
 
   /* ====== Encrypt flow: always writes a v3 sealed blob ====== */
-  async encrypt(pt, name) {
-    if (this._loaded() === 0) {
+  // passwordsOnly: leave PRF keys out (the bridge page, whose CLI opens it with a password)
+  async encrypt(pt, name, opts = {}) {
+    if (this._loaded() === 0 && this._dropped.size === 0) {
       this.log("❌ No secrets loaded. Will not encrypt anything.");
       return;
     }
     try {
       // strength gate: only when encrypting (decrypting old content never checks)
-      const creds = this._writeCredentials(); // one snapshot: what is checked is what is written
+      const creds = this._writeCredentials(opts); // one snapshot: what is checked is what is written
       if (creds.length === 0) {
         this.log(`❌ No PRF key for epoch ${this.epoch} and no password loaded. Will not encrypt anything.`);
         return;
@@ -967,9 +1028,13 @@ window.Texcret = {
         this.log("❌ No secrets loaded. Can't decretex.");
         return;
       }
-    } else if (this._prfKeys.length) {
-      const missing = [...epochs].filter((e) => !this._prfKeys.some((k) => k.epoch === e));
-      if (missing.length) await this.authenticate(null, { epochs: missing, legacy: false });
+    } else if (this._prfKeys.length || this._dropped.size) {
+      // keys removed when the page was hidden, or epochs this credential has on the page but not loaded
+      const ids = new Set(this._prfKeys.map((k) => this.hex(k.credHash)));
+      const missing = new Map([...epochs].filter(([e, users]) =>
+        [...users].some((u) => (ids.has(u) && !this._prfKeys.some((k) => k.epoch === e && this.hex(k.credHash) === u))
+          || this._dropped.has(u))));
+      if (missing.size) await this.authenticate(null, { epochs: missing, exact: true, legacy: false });
     }
 
     const self = this;
@@ -1040,6 +1105,7 @@ window.Texcret = {
       }
     }
 
+    this._busy++;
     try {
       // Document headers first: they unlock the keys of their blocks.
       for (const node of nodes) {
@@ -1057,6 +1123,7 @@ window.Texcret = {
         if (missing) this.log(`⚠️ ${missing} block(s) listed in a document header are missing from the page.`);
       }
     } finally {
+      this._busy--;
       this.cleanSecrets();
     }
   },

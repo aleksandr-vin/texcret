@@ -16,16 +16,9 @@ const CHROME = process.env.CHROME || ["/Applications/Google Chrome.app/Contents/
   "/usr/bin/google-chrome", "/usr/bin/chromium"].find(existsSync);
 if (!CHROME) throw new Error("no Chrome found; set CHROME");
 const TYPES = { ".js": "text/javascript", ".html": "text/html; charset=utf-8" };
-let posted = null; // what the bridge page sends "to the CLI"
 
 const server = createServer((req, res) => {
   const path = normalize(new URL(req.url, "http://x").pathname);
-  if (req.method === "POST") {
-    let body = "";
-    req.on("data", (d) => { body += d; });
-    req.on("end", () => { posted = JSON.parse(body); res.end("ok"); });
-    return;
-  }
   try {
     const data = readFileSync(join(PUBLIC, path));
     res.setHeader("content-type", TYPES[extname(path)] || "text/plain");
@@ -105,33 +98,62 @@ try {
   await open("/demo.html");
   const dec = await run(`
     const nodes = ${JSON.stringify([enc.one, enc.seven])}.map((t) => document.body.appendChild(document.createElement("p")).appendChild(document.createTextNode(t)));
-    const before = Texcret._loaded();
+    const before = Texcret._loaded(), get = navigator.credentials.get.bind(navigator.credentials);
+    let touches = 0;
+    navigator.credentials.get = (o) => { touches++; return get(o); };
     await Texcret.decretex(nodes);
-    return { before, texts: nodes.map((n) => n.nodeValue), left: Texcret._prfKeys.length, logs: __logs };`);
-  assert.deepEqual(dec, { before: 0, texts: ["from chrome", "epoch 7"], left: 0, logs: dec.logs }, dec.logs.join("\n"));
+    return { touches, before, texts: nodes.map((n) => n.nodeValue), left: Texcret._prfKeys.length, logs: __logs };`);
+  assert.deepEqual(dec, { touches: 1, before: 0, texts: ["from chrome", "epoch 7"], left: 0, logs: dec.logs }, dec.logs.join("\n"));
   console.log("ok  after a reload one sign-in opens both epochs, and the keys are gone afterwards");
 
-  await open("/bridge.html?token=t&lh=" + encodeURIComponent(base) + "&epochs=1,7");
+  await open("/bridge.html?token=t&lh=" + encodeURIComponent("https://evil.example") + "&epochs=7");
+  assert.match(await run(`
+    Texcret._passwords = ["x"];
+    window.fetch = async () => { throw new Error("SENT"); };
+    await document.querySelector("#send-to-cli").onclick();
+    return document.querySelector("#log").textContent + __logs.join("\\n");`), /doesn't point to a local/);
+
+  await open("/bridge.html?token=t&lh=" + encodeURIComponent("https://localhost:8443") + "&epochs=7,9");
   const sent = await run(`
+    window.fetch = (url, o) => { // stands in for the CLI's HTTPS server
+      if (!url.startsWith("https://localhost:8443/secrets?token=t")) throw new Error("wrong url " + url);
+      window.__sends = (window.__sends || 0) + 1;
+      return Promise.resolve(new Response(window.__body = o.body));
+    };
     await document.querySelector("#authenticate").onclick();
     await document.querySelector("#send-to-cli").onclick();
+    if (window.__sends) throw new Error("sent without a password");
     const refused = __logs.some((l) => l.includes("Load a password first")) || document.querySelector("#log").textContent.includes("Load a password first");
     await document.querySelector("#gen-pass").onclick();
     await document.querySelector("#pass-to-secret").onclick();
     const password = document.querySelector("#password").value;
     await document.querySelector("#send-to-cli").onclick();
-    return { refused, password, logs: __logs };`);
+    return { refused, password, logs: __logs, body: window.__body };`);
+  const posted = sent.body && JSON.parse(sent.body);
   assert.ok(sent.refused, "must ask for a password first");
   assert.ok(posted?.storage, "nothing posted: " + sent.logs.join("\n"));
   await open("/demo.html");
   const storage = JSON.parse(await run(`
     Texcret._passwords = [${JSON.stringify(sent.password)}];
+    if (Texcret.parseV3(new Uint8Array(Texcret.ubuf(${JSON.stringify(posted.storage)}))).recipients.some((r) => r.type !== 1)) throw new Error("not only passwords");
     const r = await Texcret.decrypt(new Uint8Array(Texcret.ubuf(${JSON.stringify(posted.storage)})));
     return Texcret.dec.decode(r.buffer);`));
-  assert.deepEqual(storage.prf.map((k) => k.epoch).sort(), [1, 7]);
+  assert.deepEqual(storage.prf.map((k) => k.epoch).sort(), [7, 9]);
   assert.ok(storage.prf.every((k) => Buffer.from(k.keyB64, "base64").length === 32));
   console.log("ok  bridge sends epoch keys, sealed, and only with a password");
   if (process.argv[2]) (await import("node:fs")).writeFileSync(process.argv[2], JSON.stringify({ ...sent, storage: posted.storage, one: enc.one, seven: enc.seven }));
+
+  await open("/demo.html");
+  const twice = await run(`
+    await document.querySelector("#register").onclick();
+    const a = Texcret._prfKeys.length, n = __logs.length;
+    await document.querySelector("#register").onclick();
+    return { a, b: Texcret._prfKeys.length, log: __logs.slice(n).join("\\n") + document.querySelector("#log").textContent };`);
+  assert.deepEqual([twice.a, twice.b], [1, 1]);
+  assert.match(twice.log, /already has a PRF credential/);
+  const creds = (await send("WebAuthn.getCredentials", { authenticatorId: first })).credentials;
+  assert.equal(creds.length, 2, "registering on a reloaded page adds a credential, it never replaces one");
+  console.log("ok  registering again never replaces a credential");
 
   await send("WebAuthn.removeVirtualAuthenticator", { authenticatorId: first });
   await addAuthenticator(false);

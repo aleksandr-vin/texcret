@@ -27,7 +27,7 @@ def decrypt(
     ),
 ):
     """Decrypt files."""
-    epochs = prf.epochs_in(p.read_bytes() for p in paths)
+    epochs = prf.epochs_in(p.read_bytes() for p in paths) if security_key else {}
     (storage_secrets, used_passwords) = prep_secrets(
         origin,
         password,

@@ -40,8 +40,10 @@ you plan to use them.
 ### Security keys and passkeys
 
 Texcret uses the WebAuthn **PRF** extension: the authenticator computes a key for your origin after a
-touch and user verification (PIN or biometrics), and the page keeps it in memory, non-extractable, only
-while it is in front. Nothing is stored on the authenticator except the credential itself.
+touch and user verification (PIN or biometrics), and the page keeps it in memory, non-extractable (the
+bridge page keeps the raw key, to send it), and drops it when the page is hidden. After that,
+encrypting is refused until you authenticate again or press **Forget everything**, so no credential is
+left out unnoticed. Nothing is stored on the authenticator except the credential itself.
 
 - A security key needs CTAP2 `hmac-secret` (YubiKey 5 series) and a PIN. Passkeys in iCloud Keychain,
   Google Password Manager and Windows Hello work where the browser and OS support PRF.
@@ -50,7 +52,15 @@ while it is in front. Nothing is stored on the authenticator except the credenti
 - **NOTE that iOS will share passkeys to your devices via iCloud.**
 
 Keys belong to an *epoch* (`Texcret.epoch`, CLI `--epoch`, default 1), so a later rotation can move to
-new keys. One touch covers two epochs.
+new keys. One touch covers two epochs. `texcret texcret` refuses to add blocks to a document whose
+header is for another epoch.
+
+Epochs limit what a leaked epoch key opens. They don't protect against a compromised origin: any script
+on it (or on another page with the same RP ID) can ask for any epoch, with one touch, because the
+salts are public.
+
+Pages that call `registerNewCredentialAndLoadSecret` or `authenticateAndLoadSecret` keep working; they
+now do `registerPrfCredential` and `authenticate`.
 
 #### Coming from largeBlob
 
@@ -153,9 +163,9 @@ Beware that bridge page will self-encrypt secrets, so to use them you'll need a 
 an extra one you loaded on the bridge page before sending secrets back to the CLI, which you then provide to the commands that use these secrets.
 You can also force excluding that password from use in encryption/decryption with `--no-arg-passwords`.
 
-The bridge page sends epoch keys only (choose with `--epoch`, repeatable), never anything a credential
-could be rebuilt from, plus any legacy largeBlob secrets it loaded. It needs a password, which is what
-the CLI opens the stored file with.
+The bridge page sends the epoch keys of the requested epochs (`--epoch`, repeatable), never anything a
+credential could be rebuilt from, plus the loaded passwords and any legacy largeBlob secrets. All of it
+is encrypted with the loaded passwords only, so it needs one, and it is only sent to this computer.
 
 ### Use a security key directly
 
@@ -165,7 +175,8 @@ With a security key plugged in over USB, no bridge page and no stored secrets ar
     texcret detexcret --security-key --origin https://aleksandr.vin --in-file docs.md
 
 It uses the PRF credentials registered on a page of that origin (RP ID = the host name) and asks for
-the key's PIN and a touch. `encrypt` and `decrypt` take the option too.
+the key's PIN and a touch. If secrets are stored for the origin too, they must open (give their
+password, or `--no-force-secrets` to leave them out). On Windows, run it as administrator. `encrypt` and `decrypt` take the option too.
 
 To check it with a real key:
 
