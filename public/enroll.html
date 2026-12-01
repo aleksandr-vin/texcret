@@ -16,7 +16,7 @@ encrypt for you; only the authenticator, on this site, can decrypt.</p>
 <p><button id="register">Register a new credential</button> then get its key</p>
 <p><button id="authenticate">Use an existing credential</button></p>
 <p><label for="key">Public key line:</label>
-<textarea id="key" rows="8" readonly></textarea>
+<textarea id="key" rows="8" readonly autocomplete="off"></textarea>
 <button id="copy" disabled>Copy</button> <span id="key-id"></span></p>
 <p>Enroll at least two authenticators: losing all of them loses the content. Enrolling the same credential again gives
 the same key, except in browsers that get security keys wrong (see the README); text for such a key still opens in
@@ -39,7 +39,7 @@ correct browsers.</p>
       try {
         const publicKey = await run();
         if (!publicKey) return;
-        const label = name.replace(/[^\p{L}\p{N}\p{P} ]/gu, "").replace(/#/g, "").trim();
+        const label = name.replace(/[^\p{L}\p{M}\p{N}\p{P} ]/gu, "").replace(/#/g, "").trim();
         const id = Texcret.hex(await Texcret.keyId(publicKey));
         // the same line as `texcret public-key` prints, plus the name of a new credential
         $("#key").value = [await Texcret.publicKeyText(publicKey), label, "# " + id].filter(Boolean).join(" ");

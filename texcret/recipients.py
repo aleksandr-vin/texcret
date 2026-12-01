@@ -66,10 +66,12 @@ def load(path: Path) -> t.List[v3.PublicKey]:
 
 def _shown(label: str) -> str:
     """A label for the terminal: short and quoted, so that it can't pass for another line of output."""
-    label = " ".join(label.split())
-    label = label if len(label) <= 40 else label[:39] + "…"
     encoding = sys.stdout.encoding or "utf-8"
-    return f'"{label}"'.encode(encoding, "backslashreplace").decode(encoding) if label else ""
+    # escape before cutting: an escape is up to 10 characters
+    label, more = (s.encode(encoding, "backslashreplace").decode(encoding) for s in (" ".join(label.split()), "…"))
+    if len(label) > 40:
+        label = label[: 40 - len(more)] + more
+    return f'"{label}"' if label else ""
 
 
 def fingerprint(keys: t.Iterable[v3.PublicKey]) -> str:

@@ -396,6 +396,7 @@ def test_labels_on_a_terminal_that_cannot_show_them(monkeypatch):
 
     monkeypatch.setattr(recipients.sys, "stdout", Out())
     assert recipients._shown("key \U0001f511") == '"key \\U0001f511"'
+    assert len(recipients._shown("\U0001f511" * 30)) <= 42  # cut after escaping, quotes included
 
 
 def test_fingerprint_is_checked_even_with_nothing_to_encrypt(tmp_path, no_secrets):
@@ -418,3 +419,9 @@ def test_no_ml_kem_keeps_the_epoch_keys(monkeypatch):
     monkeypatch.setattr(prf, "getpass", lambda *a: "1234")
     keys = prf.read_security_key("https://example.org", {1: None}, say=said.append, kem=True)
     assert len(keys) == 2 and any("no ML-KEM" in m for m in said)
+
+
+def test_labels_are_shown_on_one_line_and_short():
+    assert recipients._shown("a\t\t  b") == '"a b"'
+    assert recipients._shown("x" * 40) == '"' + "x" * 40 + '"'
+    assert len(recipients._shown("x" * 41)) == 42
