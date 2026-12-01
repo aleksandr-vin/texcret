@@ -48,12 +48,14 @@ test("a refusal can't be lifted and stops every entry point", async () => {
   T._passwords = ["x"];
   assert.equal(await T.encrypt(new Uint8Array(1), "n"), undefined);
   assert.equal(await T.decrypt(new Uint8Array(1)), undefined);
+  T._decryptV3 = () => assert.fail("decrypting");
+  assert.equal(await T.decrypt(T.MAGIC3), undefined);
   assert.equal(await T.decryptV2(new Uint8Array(1)), undefined);
   assert.equal(await T.decretex([{}]), undefined);
   assert.equal(await T.magic(), undefined);
   await assert.rejects(T.genPassphrase(), /HTTPS/);
   assert.equal(touched, 0);
-  assert.equal(logs.length, 8);
+  assert.equal(logs.length, 9);
   assert.ok(logs.every((l) => /won't run here/.test(l)), logs.join());
 });
 
