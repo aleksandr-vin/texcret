@@ -414,18 +414,19 @@ def test_config_of_another_user_is_not_used(cwd, monkeypatch):
     sub = cwd / "sub"
     sub.mkdir()
     (cwd / ".git").mkdir()
-    monkeypatch.setattr(config.os, "geteuid", lambda: 12345)
+    lstat = config.Path.lstat
+
+    class Theirs:  # CI runs as root, whose files are always trusted: fake the owner, not the current user
+        st_uid = os.geteuid() + 1
+
+    def owned_by_them(name):
+        monkeypatch.setattr(config.Path, "lstat", lambda self: Theirs if self.name == name else lstat(self))
+
+    owned_by_them("texcret.toml")
     for d in (cwd, sub):
         with pytest.raises(ValueError, match="another user"):
             config.find(d)
-    monkeypatch.undo()
-    real = os.lstat(cwd / ".git")
-
-    class Theirs:
-        st_uid = real.st_uid + 1
-
-    lstat = config.Path.lstat
-    monkeypatch.setattr(config.Path, "lstat", lambda self: Theirs if self.name == ".git" else lstat(self))
+    owned_by_them(".git")
     with pytest.raises(ValueError, match="another user"):
         config.find(sub)
     assert config.find(cwd)  # .git doesn't matter here
