@@ -12,7 +12,7 @@
 <h2>Texcret enrollment</h2>
 <p>Get the public key of a security key or passkey, to be put in a <code>recipients.txt</code>. Whoever has it can
 encrypt for you; only the authenticator, on this site, can decrypt.</p>
-<p><label for="user-name">Name shown by the authenticator:</label> <input id="user-name" value="texcret"></p>
+<p><label for="user-name">Name for a new credential:</label> <input id="user-name" value="texcret"></p>
 <p><button id="register">Register a new credential</button> then get its key</p>
 <p><button id="authenticate">Use an existing credential</button></p>
 <p><label for="key">Public key line:</label>
@@ -31,7 +31,7 @@ correct browsers.</p>
     Texcret.setRPName("Tex(t Se)cret");
 
     // run() gives the public key, or undefined if it was cancelled or failed
-    async function enroll(run) {
+    async function enroll(run, name = "") {
       const buttons = [$("#register"), $("#authenticate")];
       $("#key").value = $("#key-id").textContent = ""; // never leave another credential's key here
       $("#copy").disabled = true;
@@ -39,9 +39,11 @@ correct browsers.</p>
       try {
         const publicKey = await run();
         if (!publicKey) return;
-        const label = $("#user-name").value.replace(/[^\p{L}\p{N}\p{P} ]/gu, "").replace(/#/g, "").trim() || "texcret";
-        $("#key").value = `${await Texcret.publicKeyText(publicKey)} ${label}`;
-        $("#key-id").textContent = "key ID " + Texcret.hex(await Texcret.keyId(publicKey));
+        const label = name.replace(/[^\p{L}\p{N}\p{P} ]/gu, "").replace(/#/g, "").trim();
+        const id = Texcret.hex(await Texcret.keyId(publicKey));
+        // the same line as `texcret public-key` prints, plus the name of a new credential
+        $("#key").value = [await Texcret.publicKeyText(publicKey), label, "# " + id].filter(Boolean).join(" ");
+        $("#key-id").textContent = "key ID " + id;
         $("#copy").disabled = false;
       } finally {
         Texcret.cleanSecrets(); // nothing secret is needed any more
@@ -49,11 +51,13 @@ correct browsers.</p>
       }
     }
 
-    $("#register").onclick = () => enroll(() => {
+    $("#register").onclick = () => {
       const name = $("#user-name").value.trim() || "texcret";
-      Texcret.setUser(name, name);
-      return Texcret.registerPrfCredential(null, { kem: true, exact: true });
-    });
+      return enroll(() => {
+        Texcret.setUser(name, name);
+        return Texcret.registerPrfCredential(null, { kem: true, exact: true });
+      }, name);
+    };
     $("#authenticate").onclick = () => enroll(() => Texcret.authenticate(null, { kem: true, exact: true, legacy: false }));
     $("#copy").onclick = () => navigator.clipboard.writeText($("#key").value);
     Texcret.preload(["xwing"]);

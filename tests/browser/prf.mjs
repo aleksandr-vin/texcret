@@ -5,6 +5,7 @@
 // Not part of `npm test`: CI's container has no browser. Same flow, mocked: tests/js/prf.test.mjs.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -159,9 +160,12 @@ try {
   // #6: enroll in Chrome, encrypt with the CLI and nothing but recipients.txt (empty HOME), decrypt in Chrome
   await open("/enroll.html");
   const line = await run(`await document.querySelector("#register").onclick(); return document.querySelector("#key").value;`);
-  assert.match(line, /^texcret1pq[A-Za-z0-9_-]+ texcret$/);
+  assert.match(line, /^texcret1pq[A-Za-z0-9_-]+ texcret # [0-9a-f]{16}$/);
   await open("/enroll.html");
   const again = await run(`await document.querySelector("#authenticate").onclick(); return document.querySelector("#key").value;`);
+  assert.match(again, /^texcret1pq[A-Za-z0-9_-]+ # [0-9a-f]{16}$/, "no made-up name for an existing credential");
+  const [pk] = again.split(" ");
+  assert.equal(again.split("# ")[1], createHash("sha256").update(Buffer.from(pk.slice(10), "base64url").subarray(0, 1216)).digest("hex").slice(0, 16));
   const cancelled = await run(`
     navigator.credentials.get = async () => { throw new Error("cancelled"); };
     await document.querySelector("#authenticate").onclick();
