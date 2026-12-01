@@ -1,4 +1,5 @@
 import os
+import re
 import stat
 import tempfile
 import typing as t
@@ -7,15 +8,20 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import typer
-from rich import print
+from argon2.exceptions import HashingError
 
 from texcret import blocks, config, passwords, prf, recipients, v3
-from texcret.constants import MAGIC2, MAGIC3, TEXCRET_BLOCK_RE
+from texcret.constants import MAGIC2, MAGIC3, TEXCRET_BLOCK_RE, TEXCRETED_BLOCK_RE
 from texcret.utils import ask_passwords, open_blob, parse_header_v2, prep_secrets
 
 
 def red(msg: str) -> None:
     typer.secho(msg, fg="red")
+
+
+def shown(path: Path) -> str:
+    """A path for the terminal: no escape sequences, no broken characters."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape", "surrogatepass").decode() for c in str(path))
 
 
 # ---------- who can read ----------
@@ -74,6 +80,14 @@ def dropped(before: t.Iterable[t.Sequence[Who]], after: t.Iterable[Who]) -> t.Li
     return list(out.elements())
 
 
+def added(before: t.Iterable[t.Sequence[Who]], after: t.Sequence[Who]) -> t.List[Who]:
+    """Recipients in the new set that some object didn't have until now."""
+    out: Counter = Counter()
+    for whos in before:
+        out |= Counter(map(same_reader, after)) - Counter(map(same_reader, whos))
+    return list(out.elements())
+
+
 # ---------- files ----------
 
 
@@ -83,8 +97,8 @@ class Source:
 
     path: Path
     blob: bytes = b""
+    data: bytes = b""
     text: str = ""
-    crlf: bool = False
     found: t.Sequence[blocks.Found] = ()
 
     @property
@@ -103,12 +117,13 @@ def read(path: Path) -> t.Optional[Source]:
     """None if there is nothing encrypted in it. ValueError if it isn't text."""
     data = path.read_bytes()
     if data.startswith((MAGIC2, MAGIC3)):
-        return Source(path, blob=data)
+        return Source(path, blob=data, data=data)
     text = data.decode("utf-8")
-    crlf = "\r\n" in text
-    text = text.replace("\r\n", "\n")
     found = blocks.scan(text)
-    return Source(path, text=text, crlf=crlf, found=found) if found else None
+    rest = "".join(TEXCRETED_BLOCK_RE.split(text)[::2])  # all but the blocks' contents
+    if re.search(r"VFhDMwAA|WUtMQjIA|(?i:\[\s*Texcret\s*(start|end)\s*\]:)", rest):
+        raise ValueError("it has texcreted data outside of complete [Texcret start] ... [Texcret end] blocks")
+    return Source(path, data=data, text=text, found=found) if found else None
 
 
 @dataclass
@@ -156,7 +171,7 @@ class Opener:
         said: t.List[str] = []
         docs = blocks.unlock_headers(found, self.secrets, self.passwords, said.append)
         if None in docs.values():
-            raise ValueError("a document header can't be opened (no matching secret, modified, or conflicting)")
+            raise ValueError("document header: " + " ".join(dict.fromkeys(said)).replace("; its blocks are left as is", "").replace("; their blocks are left as is", ""))
         out: t.List[t.Optional[bytes]] = []
         for n, f in enumerate(found, start=1):
             try:
@@ -164,11 +179,10 @@ class Opener:
             except ValueError as e:
                 raise ValueError(f"object #{n} can't be opened ({e})") from None
         # the new header can't list a block that isn't there, so the trace of a deletion would be lost
-        present = {f.obj.block_id for f in found if f.is_doc_block}
-        missing = {b for doc in docs.values() for b in doc.block_ids} - present
+        missing = sum(blocks.missing_blocks(found, docs).values())
         if missing and not self.accept_missing:
             raise ValueError(
-                f"{len(missing)} block(s) listed in a document header are missing; "
+                f"{missing} block(s) listed in a document header are missing; "
                 "if they were deleted on purpose, pass --accept-missing"
             )
         return out
@@ -182,46 +196,79 @@ def rotate_file(blob: bytes, opener: Opener, writer: Writer) -> bytes:
     return new
 
 
+def _span(text: str, m: re.Match) -> t.Tuple[int, int]:
+    """The block with the line breaks that belong to it (see TEXCRETED_BLOCK_RE), CRLF too."""
+    start, end = m.span()
+    if text[start] == "\n" and text[:start].endswith("\r"):
+        start -= 1
+    if text.startswith("\r\n", end) and text[end - 1] != "\n":
+        end += 2
+    return start, end
+
+
 def rotate_text(src: Source, opener: Opener, writer: Writer) -> str:
     """Every block re-encrypted under new keys, for the writer's recipients. The plaintext stays in
-    memory, and nothing of the old headers is reused: their document keys are known to old readers."""
+    memory, and nothing of the old headers is reused: their document keys are known to old readers.
+
+    Blocks change in place, between their markers. The new header takes the place of the first old
+    one (or, if none is before its first block, comes right before that), other headers go; all other text stays byte for byte."""
     plain = opener.blocks(src.found)
-    doc: t.Optional[v3.Doc] = None
+    text, doc = src.text, None
     manifest: t.List[bytes] = []
-    out: t.List[str] = []
-    first: t.Optional[int] = None  # where in `out` the document's first block is
-    last = 0
-    for f, pt in zip(src.found, plain):
-        out.append(src.text[last : f.match.start()])
-        last = f.match.end()
+    new: t.Dict[int, bytes] = {}  # index in found -> new object
+    for i, (f, pt) in enumerate(zip(src.found, plain)):
         if pt is None:
             continue
         sealed = isinstance(f.obj, v3.Sealed)
         if writer.per_block or (writer.per_block is None and sealed):
-            blob = v3.seal(pt, f.obj.name if sealed else "---", writer.secrets, writer.passwords)
+            new[i] = v3.seal(pt, f.obj.name if sealed else "---", writer.secrets, writer.passwords)
         else:
-            if doc is None:
-                doc, first = v3.Doc.new(writer.secrets, writer.passwords), len(out)
-            block_id, blob = doc.seal_block(pt)
+            doc = doc or v3.Doc.new(writer.secrets, writer.passwords)
+            block_id, new[i] = doc.seal_block(pt)
             manifest.append(block_id)
-        out.append(blocks.to_markdown(blob, writer.pretty))
-    out.append(src.text[last:])
+    before: t.Optional[int] = None  # the block to put a header before, if there is no old one to replace
     if doc is not None:
-        out.insert(first, blocks.to_markdown(doc.header(manifest), writer.pretty))
-    text = "".join(out)
+        header = doc.header(manifest)
+        first = next(i for i in new if isinstance(v3.parse(new[i]), v3.DocBlock))
+        slot = next((i for i, f in enumerate(src.found[:first]) if f.is_header), None)
+        if slot is not None:
+            new[slot] = header
+        else:
+            before = first
+
+    out: t.List[str] = []
+    last = 0
+    for i, f in enumerate(src.found):
+        m = f.match
+        nl = "\r\n" if "\r\n" in m.group(0) else "\n"
+        if i not in new:  # a header that goes
+            start, end = _span(text, m)
+            out.append(text[last:start])
+            if text[:start][-1:] not in ("", "\n") and text[end : end + 1] not in ("", "\n", "\r"):
+                out.append(nl)  # don't join two lines
+            last = end
+            continue
+        if i == before:
+            start = m.start() + (text[m.start()] == "\n")
+            out += [text[last:start], "" if start == 0 or text[start - 1] == "\n" else nl]
+            out.append(blocks.to_markdown(header, writer.pretty).strip().replace("\n", nl) + nl + nl)
+            last = start
+        body = blocks.to_markdown(new[i], writer.pretty).replace("\n", nl)
+        inner = TEXCRETED_BLOCK_RE.search(body).group(1)
+        out += [text[last : m.start(1)], inner]
+        last = m.end(1)
+    result = "".join([*out, text[last:]])
     if writer.check:
         opener.prove(
             [p for p in plain if p is not None],
-            lambda o: [p for p in o.blocks(blocks.scan(text)) if p is not None],
+            lambda o: [p for p in o.blocks(blocks.scan(result)) if p is not None],
         )
-    return text
+    return result
 
 
-def replace(path: Path, data: bytes) -> None:
-    """Write whole or not at all, keeping the file's permissions (and a symlink)."""
-    path = path.resolve()
-    mode = stat.S_IMODE(path.stat().st_mode)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+def write(path: Path, data: bytes, mode: int) -> None:
+    """Write whole or not at all."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name[:100]}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
@@ -232,6 +279,30 @@ def replace(path: Path, data: bytes) -> None:
     except BaseException:
         os.unlink(tmp)
         raise
+
+
+def save(src: Source, dst: Path, data: bytes) -> None:
+    """To `dst`, with the source's permissions; in place (through a symlink) if that is the source."""
+    real = src.path.resolve()
+    st = real.stat()
+    if src.path.read_bytes() != src.data:
+        raise ValueError("it changed while it was being rotated; run rotate again")
+    if dst == src.path:
+        dst = real
+        if st.st_nlink > 1:
+            typer.secho(f"Warning: {shown(src.path)} has other hard links; they keep the old content.", fg="yellow")
+    elif dst.is_symlink():
+        raise ValueError(f"{shown(dst)} is a symlink")
+    write(dst, data, stat.S_IMODE(st.st_mode))
+
+
+def opens(blob: bytes, password: str) -> bool:
+    try:
+        if v3.is_v3(blob) and isinstance(obj := v3.parse(blob), v3.DocHeader):
+            return v3.unlock_doc(obj, [], [password]) is not None
+        return open_blob(blob, [], [password]) is not None
+    except ValueError:
+        return False
 
 
 # ---------- command ----------
@@ -272,6 +343,9 @@ def rotate(
     recipients_fingerprint: str = typer.Option(
         None, "--recipients-fingerprint", help="Refuse unless the --recipients keys have this fingerprint"
     ),
+    exclude: t.List[str] = typer.Option(
+        None, "--exclude-credential", help="PRF credential (16 hex digits, see --dry-run) that only decrypts and is never a recipient"
+    ),
     with_loaded: bool = typer.Option(
         False,
         "--with-loaded",
@@ -300,7 +374,12 @@ def rotate(
     no_config: bool = config.NO_CONFIG_OPTION,
 ):
     """Re-encrypt texcreted blocks and encrypted files for the current recipients and epoch."""
+    if in_file and out_dir:
+        raise typer.BadParameter("--in-file and --out-dir don't go together")
     try:
+        excluded = {h.lower() for h in exclude or []}
+        if bad := [h for h in excluded if not re.fullmatch("[0-9a-f]{16}", h)]:
+            raise ValueError(f"not a credential hash (16 hex digits): {bad[0]!r}")
         epoch, recipients_file = config.resolve(config_file, no_config, epoch, recipients_file)
         public_keys = recipients.prepare(recipients_file, recipients_fingerprint, typer.echo)
     except ValueError as e:
@@ -314,18 +393,19 @@ def rotate(
         try:
             src = read(p)
             if src is None:
-                print(f"Nothing encrypted in {p}")
+                typer.echo(f"Nothing encrypted in {shown(p)}")
                 continue
             before = [who_in(b) for b in src.holders]
         except (OSError, ValueError) as e:
-            red(f"Skipped {p}: {e}")
+            why = str(e) if isinstance(e, ValueError) and not isinstance(e, UnicodeError) else type(e).__name__
+            red(f"Skipped {shown(p)}: {why}")
             failed = True
             continue
         sources.append(src)
         if src.text and TEXCRET_BLOCK_RE.search(src.text):
-            typer.secho(f"Warning: {p} has blocks that aren't encrypted yet; rotate leaves them.", fg="yellow")
+            typer.secho(f"Warning: {shown(p)} has blocks that aren't encrypted yet; rotate leaves them.", fg="yellow")
         if dry_run:
-            typer.echo(f"{p}: {len(src.found) - sum(f.is_header for f in src.found) if src.found else 1} "
+            typer.echo(f"{shown(p)}: {len(src.found) - sum(f.is_header for f in src.found) if src.found else 1} "
                        f"{'block(s)' if src.found else 'encrypted file'}")
             for n, (b, whos) in enumerate(zip(src.holders, before), start=1):
                 obj = v3.parse(b) if v3.is_v3(b) else None
@@ -335,17 +415,26 @@ def rotate(
             for f in src.found:
                 if f.obj is None:
                     red(f"  unreadable block: {f.error}")
+                    failed = True
             if public_keys and not with_loaded:
-                lost = dropped(before, [("X-Wing", k.id.hex()) for k in public_keys])
-                if lost:
-                    show("rotating removes:", lost, labels)
+                after = [("X-Wing", k.id.hex()) for k in public_keys]
+                for title, whos in (("rotating removes:", dropped(before, after)), ("rotating adds:", added(before, after))):
+                    if whos:
+                        show(title, whos, labels)
     if dry_run:
         raise typer.Exit(13 if failed else 0)
     if not sources:
-        print("Nothing to do.")
+        typer.echo("Nothing to do.")
         raise typer.Exit(13 if failed else 0)
 
-    old = ask_passwords(origin, old_password, allow_external_password_cache, reset_external_cache, kind="old ")
+    dsts = {s.path: s.path if in_file else (out_dir or s.path.parent) / (s.path.name + ".rotated") for s in sources}
+    real = [d.resolve() if in_file else d.parent.resolve() / d.name for d in dsts.values()]
+    if len(set(real)) < len(real):
+        red("Two of the files would be written to the same place; rotate them separately.")
+        raise typer.Exit(11)
+
+    # never from the cache: that could answer with a password retired earlier
+    old = list(dict.fromkeys(ask_passwords(origin, old_password, False, False, kind="old ")))
     storage_secrets, used_passwords = [], []
     if not old or password or security_key or not public_keys:
         all_blobs = [b for s in sources for b in s.blobs]
@@ -363,10 +452,22 @@ def rotate(
             epochs=epochs,
             kem=kem,
         )
+    # a typo must not leave someone in who was meant to go
+    known = {s.cred_hash.hex() for s in storage_secrets if isinstance(s, v3.PrfKey)}
+    known |= {w[1] for s in sources for b in s.holders for w in who_in(b) if w[0] == "PRF"}
+    if excluded - known:
+        red(f"--exclude-credential {min(excluded - known)}: no such credential here")
+        raise typer.Exit(11)
+    for n, p in enumerate(old, start=1):
+        if p not in used_passwords and not any(opens(b, p) for s in sources for b in s.holders):
+            red(f"--old-password #{n} opens nothing here and isn't among the loaded passwords (a typo?); nothing was rotated.")
+            raise typer.Exit(11)
     write_secrets: t.List[v3.Secret] = list(public_keys)
     write_passwords: t.List[str] = []
     if with_loaded or not public_keys:
-        write_secrets = prf.writers(storage_secrets, epoch, warn=red) + write_secrets
+        write_secrets = [
+            s for s in prf.writers(storage_secrets, epoch, warn=red) if s.cred_hash.hex() not in excluded
+        ] + write_secrets
         write_passwords = [p for p in used_passwords if p not in old]
     if not write_secrets and not write_passwords:
         red(f"No public keys, PRF keys (epoch {epoch}) or passwords to encrypt for.")
@@ -380,26 +481,20 @@ def rotate(
     for src in sources:
         p = src.path
         try:
-            if src.blob:
-                data = rotate_file(src.blob, opener, writer)
-            else:
-                text = rotate_text(src, opener, writer)
-                data = (text.replace("\n", "\r\n") if src.crlf else text).encode("utf-8")
-            if in_file:
-                dst = p
-                replace(p, data)
-            else:
-                (out_dir or p.parent).mkdir(parents=True, exist_ok=True)
-                dst = (out_dir or p.parent) / (p.name + ".rotated")
-                dst.write_bytes(data)
-        except (OSError, ValueError) as e:
-            red(f"Not rotated {p}: {e}")
+            data = rotate_file(src.blob, opener, writer) if src.blob else rotate_text(src, opener, writer).encode("utf-8")
+            dst = dsts[p]
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            save(src, dst, data)
+        except (OSError, ValueError, HashingError, MemoryError) as e:
+            why = str(e) if isinstance(e, ValueError) and not isinstance(e, UnicodeError) else type(e).__name__
+            red(f"Not rotated {shown(p)}: {why}")
             failed = True
             continue
-        print(f"[green]✓[/green] Rotated {p}" + ("" if dst == p else f" -> {dst}"))
-        lost = dropped([who_in(b) for b in src.holders], writer.whos)
-        if lost:
-            show("No longer readable by:", lost, labels)
+        typer.echo(f"✓ Rotated {shown(p)}" + ("" if dst == p else f" -> {shown(dst)}"))
+        before = [who_in(b) for b in src.holders]
+        for title, whos in (("No longer readable by:", dropped(before, writer.whos)), ("Newly readable by:", added(before, writer.whos))):
+            if whos:
+                show(title, whos, labels)
     if failed:  # old recipients can still read something
         red("Some files still have their old recipients.")
         raise typer.Exit(13)

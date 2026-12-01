@@ -14,6 +14,7 @@ from texcret import blocks, config, prf, recipients, utils, v3, xwing
 from texcret.cli import app
 from texcret.commands.detexcret import process_texcreted_blocks
 from texcret.commands.texcret import process_texcret_blocks
+from texcret.constants import TEXCRETED_BLOCK_RE
 
 rot = importlib.import_module("texcret.commands.rotate")
 enc_cmd = importlib.import_module("texcret.commands.encrypt")
@@ -408,7 +409,49 @@ def test_config_finds_the_nearest_within_the_repository(cwd, tmp_path):
     assert config.find(sub) is None  # never above the repository
 
 
+def test_config_of_another_user_is_not_used(cwd, monkeypatch):
+    (cwd / "texcret.toml").write_text("epoch = 2\n")
+    sub = cwd / "sub"
+    sub.mkdir()
+    (cwd / ".git").mkdir()
+    monkeypatch.setattr(config.os, "geteuid", lambda: 12345)
+    for d in (cwd, sub):
+        with pytest.raises(ValueError, match="another user"):
+            config.find(d)
+    monkeypatch.undo()
+    real = os.lstat(cwd / ".git")
+
+    class Theirs:
+        st_uid = real.st_uid + 1
+
+    lstat = config.Path.lstat
+    monkeypatch.setattr(config.Path, "lstat", lambda self: Theirs if self.name == ".git" else lstat(self))
+    with pytest.raises(ValueError, match="another user"):
+        config.find(sub)
+    assert config.find(cwd)  # .git doesn't matter here
+
+
+def test_config_that_is_not_a_file_is_not_skipped(cwd):
+    (cwd / "texcret.toml").symlink_to(cwd / "nowhere")
+    with pytest.raises(ValueError, match="not a file"):
+        config.find(cwd)
+    (cwd / "texcret.toml").unlink()
+    (cwd / "texcret.toml").mkdir()
+    with pytest.raises(ValueError, match="not a file"):
+        config.find(cwd)
+
+
+def test_a_deleted_directory_is_explained(cwd, monkeypatch):
+    def gone():
+        raise FileNotFoundError
+
+    monkeypatch.setattr(config.Path, "cwd", gone)
+    with pytest.raises(ValueError, match="--no-config"):
+        config.resolve(None, False, None, None)
+
+
 @pytest.mark.parametrize("text", [
+    "x = " + "[" * 100000, "recipients = '" + "a" * 5000 + "'", 'recipients = "\\u001b]0;pwn\\u0007x"', 'recipients = "a\\u0000"',
     "epoch = 'two'", "epoch = true", "epoch = -1", "epoch = 4294967296", "epoch = 1.0", "recipient = 'recipients.txt'",
     "recipients = 'nope.txt'", "recipients = ''", "recipients = ['recipients.txt']", "epoch = ", "[epoch]\nn = 1",
 ])
@@ -421,7 +464,7 @@ def test_bad_config_stops_everything(cwd, loaded, text):
     for cmd, p in (("texcret", f), ("encrypt", f), ("rotate", g)):
         before = p.read_text()
         r = runner.invoke(app, [cmd, str(p)])
-        assert r.exit_code == 11 and "texcret.toml" in r.output, (cmd, r.output)
+        assert r.exit_code == 11 and "texcret.toml" in r.output and "\x1b" not in r.output, (cmd, r.output)
         assert p.read_text() == before
     assert sorted(p.name for p in cwd.iterdir()) == ["a.md", "g.md", "recipients.txt", "texcret.toml"]
 
@@ -477,7 +520,357 @@ def test_key_id_comment_must_match_the_key(cwd):
     a, b = (recipients.to_text(p.key) for p in PKS[:2])
     f.write_text(f"{a} # {PKS[0].id.hex()}\n{b} bob # {PKS[1].id.hex().upper()}\n")
     assert len(recipients.load(f)) == 2
-    for line in (f"{a} # {PKS[1].id.hex()}", f"{a} bob # {PKS[1].id.hex()}", f"{a} {PKS[1].id.hex()}"):
+    for line in (f"{a} # {PKS[1].id.hex()}", f"{a} bob # {PKS[1].id.hex()}", f"{a} {PKS[1].id.hex()}",
+                 f"{a} # {PKS[1].id.hex()} bob", f"{a} bob {PKS[1].id.hex()}.", f"{a} {PKS[0].id.hex()} # {PKS[1].id.hex()}"):
         f.write_text(line + "\n")
         with pytest.raises(ValueError, match="r.txt:1: the key ID is"):
             recipients.load(f)
+
+
+# ---------- what the first review found ----------
+
+
+def raw(path, data):
+    path.write_bytes(data)
+    return path
+
+
+@pytest.mark.parametrize("typo", ["not-the-password", STRONG + " "])
+def test_a_mistyped_old_password_stops(cwd, loaded, typo):
+    f = make(cwd / "a.md", tb("one"), [], [STRONG, STRONG2])
+    before = f.read_text()
+    loaded["passwords"] = [STRONG, STRONG2]
+    r = run(f, "--in-file", "--old-password", typo)
+    assert r.exit_code == 11 and "opens nothing here" in r.output and f.read_text() == before
+
+
+def test_old_password_is_never_asked_from_the_cache(cwd, loaded, monkeypatch):
+    asked = []
+    monkeypatch.setattr(utils, "call_pinentry_getpin", lambda *a, **k: asked.append(k) or STRONG)
+    f = make(cwd / "a.md", tb("one"), [], [STRONG, STRONG2])
+    loaded["passwords"] = [STRONG2]
+    assert run(f, "--in-file", "--old-password", "-").exit_code == 0
+    assert [k["allow_external_password_cache"] for k in asked] == [False]
+
+
+def test_old_password_works_for_every_kind_of_object(cwd, loaded):
+    v = next(v for v in json.loads((VECTORS_DIR / "v2.json").read_text())["vectors"] if v["id"] == "text-password")
+    old = v["recipients"][0]["password"]
+    files = [cwd / "v2.md", cwd / "sealed.enc"]
+    files[0].write_text("x" + blocks.to_markdown(base64.b64decode(v["blob_b64"])))
+    files[1].write_bytes(v3.seal(b"x", "x", [], [old]))
+    for f in files:
+        loaded["passwords"] = [STRONG]
+        assert run(f, "--in-file", "--old-password", old).exit_code == 0
+
+
+def test_excluded_credential(cwd, loaded):
+    a, b = prf_key(), prf_key(cred=b"cred-two")
+    f = make(cwd / "a.md", tb("one"), [a, b])
+    loaded["secrets"] = [a, b]
+    for bad in ("0" * 16, "xyz"):
+        assert run(f, "--in-file", "--exclude-credential", bad).exit_code == 11
+    r = run(f, "--in-file", "--exclude-credential", b.cred_hash.hex().upper())
+    assert r.exit_code == 0, r.output
+    assert plain(f, [a]) == tb("one") and plain(f, [b]) == f.read_text()
+
+
+def test_a_planted_block_cannot_stand_in_for_a_deleted_one(cwd, loaded):
+    f = make(cwd / "a.md", f"{tb('keep')} mid {tb('victim')}", PKS[:1])
+    victim = blocks.scan(f.read_text())[2]
+    evil = v3.Doc.new(PKS[:1], [])
+    ids = iter([victim.obj.block_id, os.urandom(12)])
+    bid, blob = evil.seal_block(b"EVIL", rand=lambda n: next(ids))
+    assert bid == victim.obj.block_id
+    f.write_text(f.read_text()[: victim.match.start()] + blocks.to_markdown(evil.header([bid])) + blocks.to_markdown(blob))
+    before = f.read_text()
+    loaded["secrets"] = [KEMS[0]]
+    r = run(f, "--in-file", "--recipients", rfile(cwd, 0))
+    assert r.exit_code == 13 and "missing" in r.output and f.read_text() == before
+
+
+def test_detexcret_warns_about_a_replaced_block(cwd, capsys):
+    f = make(cwd / "a.md", f"{tb('keep')} mid {tb('victim')}", PKS[:1])
+    victim = blocks.scan(f.read_text())[2]
+    evil = v3.Doc.new(PKS[:1], [])
+    ids = iter([victim.obj.block_id, os.urandom(12)])
+    bid, blob = evil.seal_block(b"EVIL", rand=lambda n: next(ids))
+    f.write_text(f.read_text()[: victim.match.start()] + blocks.to_markdown(evil.header([bid])) + blocks.to_markdown(blob))
+    capsys.readouterr()
+    plain(f, KEMS[:1])
+    assert "1 block(s) listed in the document header are missing" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("name", ["[b].md", "[link=x].md", "a\x1b[2Jb.md"])
+def test_odd_file_names(cwd, loaded, name):
+    f = make(cwd / name, tb("one"), PKS[:1])
+    good = make(cwd / "z.md", tb("two"), PKS[:1])
+    loaded["secrets"] = [KEMS[0]]
+    r = run(f, good, "--in-file", "--recipients", rfile(cwd, 0))
+    assert r.exit_code == 0 and "\x1b" not in r.output, r.output
+    assert ("Rotated " + str(cwd / name).replace("\x1b", "\\x1b")).replace("\n", "") in r.output.replace("\n", "")
+
+
+def test_closing_markup_in_a_path(cwd, loaded):
+    (cwd / "[").mkdir()
+    f = make(cwd / "[" / "b].md", tb("one"), PKS[:1])
+    loaded["secrets"] = [KEMS[0]]
+    assert run(f, "--in-file", "--recipients", rfile(cwd, 0)).exit_code == 0
+
+
+def test_an_edit_while_waiting_for_a_touch_is_not_lost(cwd, monkeypatch):
+    f = make(cwd / "a.md", tb("one"), PKS[:1])
+
+    def prep(*a, **k):
+        f.write_text(f.read_text() + "edited meanwhile")
+        return [KEMS[0]], []
+
+    monkeypatch.setattr(rot, "prep_secrets", prep)
+    r = run(f, "--in-file", "--recipients", rfile(cwd, 0))
+    assert r.exit_code == 13 and "changed while" in r.output and f.read_text().endswith("edited meanwhile")
+
+
+def test_outputs_do_not_collide_or_follow_symlinks(cwd, loaded):
+    for d in ("a", "b"):
+        (cwd / d).mkdir()
+        make(cwd / d / "i.md", tb(d), PKS[:1])
+    loaded["secrets"] = [KEMS[0]]
+    rec, out = rfile(cwd, 0), cwd / "out"
+    r = run("a/i.md", "b/i.md", "--out-dir", out, "--recipients", rec)
+    assert r.exit_code == 11 and not out.exists()
+    assert run("a/i.md", "--in-file", "--out-dir", out, "--recipients", rec).exit_code == 2
+    out.mkdir()
+    target = cwd / "bashrc"
+    target.write_text("mine")
+    (out / "i.md.rotated").symlink_to(target)
+    (cwd / "a" / "i.md").chmod(0o600)
+    r = run("a/i.md", "--out-dir", out, "--recipients", rec)
+    assert r.exit_code == 13 and target.read_text() == "mine"
+    (out / "i.md.rotated").unlink()
+    assert run("a/i.md", "--out-dir", out, "--recipients", rec).exit_code == 0
+    assert stat.S_IMODE((out / "i.md.rotated").stat().st_mode) == 0o600
+
+
+def outside(text):
+    """Everything but the blocks' contents."""
+    return "".join(TEXCRETED_BLOCK_RE.split(text)[::2])
+
+
+@pytest.mark.parametrize("around", [
+    ("a\r\nb\nc\n", "\nd\r\ne\n"), ("# Title", "Intro"), ("x ", " y"), ("\ufeffa\n\n", "\n\n\nb"), ("", ""),
+])
+def test_text_outside_blocks_is_untouched(cwd, loaded, around):
+    f = make(cwd / "a.md", around[0] + tb("one") + around[1], PKS[:1])
+    for data in (f.read_bytes(), f.read_bytes().replace(b"\n", b"\r\n")):
+        f.write_bytes(data)
+        loaded["secrets"] = [KEMS[0]]
+        assert run(f, "--in-file", "--recipients", rfile(cwd, 0)).exit_code == 0
+        assert outside(f.read_bytes().decode()) == outside(data.decode())
+
+
+@pytest.mark.parametrize("nl", ["\n", "\r\n"])
+def test_mixed_line_endings_stay(cwd, loaded, nl):
+    f = make(cwd / "a.md", tb("one"), PKS[:1])
+    data = b"top\r\nlf\n" + f.read_bytes().replace(b"\n", nl.encode()) + b"x\r\ny\nz"
+    f.write_bytes(data)
+    loaded["secrets"] = [KEMS[0]]
+    assert run(f, "--in-file", "--recipients", rfile(cwd, 0)).exit_code == 0
+    new = f.read_bytes()
+    assert new.startswith(b"top\r\nlf\n") and new.endswith(b"x\r\ny\nz") and len(new) == len(data)
+
+
+@pytest.mark.parametrize("nl", ["\n", "\r\n"])
+def test_a_header_that_goes_does_not_join_lines(cwd, loaded, nl):
+    f = make(cwd / "a.md", tb("one"), PKS[:1])
+    h, b = blocks.scan(f.read_text())
+    text = "# Title" + h.match.group(0) + "Intro" + b.match.group(0)
+    f.write_bytes(text.replace("\n", nl).encode())
+    loaded["secrets"] = [KEMS[0]]
+    assert run(f, "--in-file", "--recipients", rfile(cwd, 0), "--per-block").exit_code == 0
+    out = f.read_bytes().decode()
+    assert out.startswith(f"# Title{nl}Intro{nl}[Texcret start]") and (nl == "\n" or out.count("\n") == out.count("\r\n"))
+
+
+@pytest.mark.parametrize("nl", ["\n", "\r\n"])
+def test_a_new_header_before_a_v2_block(cwd, loaded, nl):
+    v = next(v for v in json.loads((VECTORS_DIR / "v2.json").read_text())["vectors"] if v["id"] == "text-password")
+    loaded["secrets"], loaded["passwords"] = [KEMS[0]], [v["recipients"][0]["password"]]
+    f = cwd / "a.md"
+    for lead in ("top\n", "top ", ""):
+        md = blocks.to_markdown(base64.b64decode(v["blob_b64"])).lstrip("\n")
+        f.write_bytes((lead + md + "end").replace("\n", nl).encode())
+        assert run(f, "--in-file", "--recipients", rfile(cwd, 0)).exit_code == 0
+        out = f.read_bytes().decode()
+        assert [type(x.obj) for x in blocks.scan(out)] == [v3.DocHeader, v3.DocBlock]
+        assert out.startswith(lead.strip()) and out.endswith(nl + "end")
+        assert nl == "\n" or out.count("\n") == out.count("\r\n")
+        assert "\r\r" not in out
+
+
+def test_errors_while_encrypting_do_not_stop_the_other_files(cwd, loaded, monkeypatch):
+    a, b = (make(cwd / n, tb(n), PKS[:1]) for n in ("a.md", "b.md"))
+    real, calls = v3.Doc.new, []
+
+    def new(*args, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            raise rot.HashingError("Memory allocation error")
+        return real(*args, **k)
+
+    monkeypatch.setattr(v3.Doc, "new", new)
+    loaded["secrets"] = [KEMS[0]]
+    r = run(a, b, "--in-file", "--recipients", rfile(cwd, 0, 1))
+    assert r.exit_code == 13 and "Not rotated" in r.output
+    assert "b.md" in plain(b, [KEMS[1]])
+
+
+def test_too_many_blocks_is_an_error_not_a_crash():
+    with pytest.raises(ValueError, match="65535"):
+        v3.Doc.new(PKS[:1], []).header([b"x" * 16] * 65536)
+
+
+def test_leftover_ciphertext_fails(cwd, loaded):
+    good = make(cwd / "a.md", tb("one"), PKS[:1]).read_text()
+    loaded["secrets"] = [KEMS[0]]
+    for text in (good.rsplit("[Texcret end]", 1)[0], good + "[Texcret start]: #\n", "<p>VFhDMwAAAwE</p>", "WUtMQjIA"):
+        f = cwd / "b.md"
+        f.write_text(text)
+        for flag in ("--in-file", "--dry-run"):
+            r = run(f, flag, "--recipients", rfile(cwd, 0))
+            assert r.exit_code == 13 and f.read_text() == text
+
+
+def test_dry_run_fails_where_the_real_run_would(cwd):
+    f = cwd / "a.md"
+    f.write_text("\n[Texcret start]: #\n\n!!!\n\n[Texcret end]: #\n")
+    assert run(f, "--dry-run").exit_code == 13
+    f.write_bytes(b"\xff\xfe")
+    assert run(f, "--dry-run").exit_code == 13 and run(f).exit_code == 13
+
+
+def test_new_readers_are_listed(cwd, loaded):
+    a = make(cwd / "a.md", tb("alice only"), PKS[:1])
+    b = make(cwd / "b.md", tb("both"), PKS[:2])
+    a.write_text(a.read_text() + b.read_text())
+    loaded["secrets"] = [KEMS[0]]
+    rec = rfile(cwd, 0, 1)
+    for flag, title in (("--dry-run", "rotating adds:"), ("--in-file", "Newly readable by:")):
+        r = run(a, flag, "--recipients", rec)
+        assert r.exit_code == 0 and PKS[1].id.hex() in r.output.split(title)[1]
+
+
+def test_why_a_header_fails_is_said(cwd, loaded):
+    f = make(cwd / "a.md", tb("one"), PKS[:1])
+    loaded["secrets"] = [KEMS[1]]
+    assert "No loaded secret opens" in run(f, "--in-file", "--recipients", rfile(cwd, 0)).output.replace("\n", " ")
+
+
+@pytest.mark.parametrize("kind", ["text", "file"])
+def test_the_result_is_compared_with_the_original(cwd, loaded, monkeypatch, kind):
+    loaded["secrets"] = [KEMS[0]]
+    if kind == "text":
+        f = make(cwd / "a.md", tb("one"), PKS[:1])
+        real = v3.Doc.seal_block
+        monkeypatch.setattr(v3.Doc, "seal_block", lambda self, pt, rand=None: real(self, pt + b"!", rand))
+    else:
+        f = raw(cwd / "a.enc", v3.seal(b"one", "n", PKS[:1], []))
+        seal = v3.seal
+        monkeypatch.setattr(v3, "seal", lambda pt, *a, **k: seal(pt + b"!", *a, **k))
+    before = f.read_bytes()
+    r = run(f, "--in-file", "--recipients", rfile(cwd, 0))
+    assert r.exit_code == 13 and "same content" in r.output and f.read_bytes() == before
+
+
+def test_lockout_of_an_encrypted_file_needs_a_yes(cwd, loaded):
+    f = raw(cwd / "a.enc", v3.seal(b"one", "n", PKS[:1], []))
+    before = f.read_bytes()
+    loaded["secrets"] = [KEMS[0]]
+    r = run(f, "--in-file", "--recipients", rfile(cwd, 1))
+    assert r.exit_code == 13 and "--allow-lockout" in r.output and f.read_bytes() == before
+
+
+def test_weak_password_flag_and_plain_base64(cwd, loaded):
+    f = make(cwd / "a.md", tb("one"), [], ["password1"])
+    loaded["passwords"] = ["password1"]
+    assert run(f, "--in-file", "--allow-weak-password", "--no-pretty").exit_code == 0
+    assert all("\n" not in x.match.group(1).strip() for x in blocks.scan(f.read_text()))
+
+
+def test_read_only_prf_keys_never_write(cwd, loaded):
+    k = prf_key()
+    twice = v3.PrfKey(k.cred_hash, 1, os.urandom(32), read_only=True)
+    f = make(cwd / "a.md", tb("one"), [k])
+    loaded["secrets"] = [twice, k]
+    assert run(f, "--in-file").exit_code == 0
+    assert plain(f, [k]) == tb("one") and plain(f, [twice]) == f.read_text()
+
+
+# ---------- security key and stored secrets, end to end ----------
+
+
+@pytest.fixture
+def soft_key(monkeypatch):
+    from test_prf import CRED_A, SoftKey
+
+    touches = []
+
+    monkeypatch.setattr(prf, "_devices", lambda: [SoftKey({CRED_A: b"A" * 32})])
+    monkeypatch.setattr(prf, "getpass", lambda *a: "1234")
+    real = prf._evaluate
+    monkeypatch.setattr(prf, "_evaluate", lambda c, rp, salts: touches.append(salts["first"]) or real(c, rp, salts))
+    return touches
+
+
+def test_security_key_epoch_bump_end_to_end(cwd, soft_key):
+    sk = ["--security-key", "--origin", "https://example.org"]
+    f = cwd / "a.md"
+    f.write_text(tb("one"))
+    assert runner.invoke(app, ["texcret", str(f), "--in-file", *sk]).exit_code == 0
+    soft_key.clear()
+    r = run(f, "--in-file", "--epoch", "2", *sk)
+    assert r.exit_code == 0, r.output
+    assert sorted(soft_key) == sorted([prf.epoch_salt(1), prf.epoch_salt(2)])  # no X-Wing touch
+    (w,) = rot.who_in(blocks.scan(f.read_text())[0].blob)
+    assert w[0] == "PRF" and w[2] == 2
+
+
+def test_security_key_to_public_keys_end_to_end(cwd, soft_key):
+    sk = ["--security-key", "--origin", "https://example.org"]
+    f = cwd / "a.md"
+    f.write_text(tb("one"))
+    assert runner.invoke(app, ["texcret", str(f), "--in-file", *sk]).exit_code == 0
+    mine = runner.invoke(app, ["public-key", "--origin", "https://example.org"]).stdout.splitlines()[-1]
+    (cwd / "recipients.txt").write_text(mine + "\n")
+    soft_key.clear()
+    r = run(f, "--in-file", "--epoch", "7", "--recipients", "recipients.txt", *sk)
+    assert r.exit_code == 0, r.output  # the result opened with the key's X-Wing key
+    assert soft_key == [prf.epoch_salt(1), prf.kem_salts()["first"]]  # not epoch 7: nothing is written for it
+    assert [w[0] for w in rot.who_in(blocks.scan(f.read_text())[0].blob)] == ["X-Wing"]
+
+
+def test_security_key_is_read_even_with_an_old_password(cwd, soft_key):
+    f = make(cwd / "a.md", tb("one"), [], [STRONG])
+    r = run(f, "--in-file", "--security-key", "--origin", "https://example.org", "--old-password", STRONG)
+    assert r.exit_code == 0, r.output
+    assert [w[0] for w in rot.who_in(blocks.scan(f.read_text())[0].blob)] == ["PRF"]
+
+
+def test_stored_passwords_end_to_end(cwd):
+    storage = json.dumps({"secretsB64": [], "passwords": [STRONG, STRONG2], "prf": []}).encode()
+    blob = v3.seal(storage, "s", [], ["unlock"])
+    utils.save_state("https://stored.example", {"secrets": base64.encodebytes(blob).decode()})
+    f = make(cwd / "a.md", tb("one"), [], [STRONG])
+    r = run(f, "--in-file", "--origin", "https://stored.example", "--password", "unlock", "--no-arg-passwords", "--old-password", STRONG)
+    assert r.exit_code == 0, r.output
+    assert plain(f, [], [STRONG2]) == tb("one") and plain(f, [], [STRONG, "unlock"]) == f.read_text()
+
+
+def test_security_key_proves_the_result_after_an_old_password(cwd, soft_key):
+    sk = ["--security-key", "--origin", "https://example.org"]
+    mine = runner.invoke(app, ["public-key", *sk[1:]]).stdout.splitlines()[-1]
+    (cwd / "recipients.txt").write_text(mine + "\n")
+    f = make(cwd / "a.md", tb("one"), [], [STRONG])
+    args = (f, "--in-file", "--recipients", "recipients.txt", "--old-password", STRONG)
+    assert run(*args).exit_code == 13  # nothing loaded opens the result
+    r = run(*args, *sk)
+    assert r.exit_code == 0, r.output

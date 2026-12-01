@@ -323,7 +323,9 @@ recipients = "recipients.txt"   # relative to this file
 ```
 
 `texcret`, `encrypt`, `rotate` and `load-secrets` (epoch only) read it from the current directory, or
-from a directory above within the same git repository, and print its path. `--epoch` and `--recipients`
+from a directory above within the same git repository, and print its path. The directory you run in
+counts, not where the files are, so use `--no-config` in a checkout you don't trust. One that belongs to
+another user is refused unless named with `--config`. `--epoch` and `--recipients`
 win over it, `--config FILE` picks another, `--no-config` ignores it. Anything unknown in it is an error.
 Like `recipients.txt`, **it decides who can read**: review changes to it.
 
@@ -342,19 +344,26 @@ To remove a reader:
 | Reader's recipient | Do this, then rotate |
 |---|---|
 | public key | delete the line from `recipients.txt` |
-| PRF credential | leave it out: load only the credentials that stay; and bump `epoch` if one of its keys may have leaked |
-| password | `--old-password -` for the old one (it decrypts, and is never a recipient), with the new one loaded; delete it from stored secrets with `load-secrets` |
+| PRF credential | `--exclude-credential <hash>` (from `--dry-run`) if it is loaded, else just leave it out; bump `epoch` if one of its keys may have leaked; `load-secrets` again without it |
+| password | `--old-password -` for the old one (it decrypts, and is never a recipient), with the new one loaded; `load-secrets` again without it |
 
 - **With a recipients file, only its keys get in.** Loaded PRF keys and passwords then only decrypt, so
   a recipient you are removing doesn't come back; `--with-loaded` adds them.
 - Without one, the recipients are the loaded PRF keys of the current epoch and the passwords. **Load every
   credential that should stay** (a second security key too). Only one key can be plugged in at a time, so
   for several, use public keys. Rotate lists each recipient that is gone ("No longer readable by").
+- With `--password` or `--security-key`, `texcret` and `encrypt` (and the `texcret` pre-commit hook) add what
+  is loaded even with a recipients file. So a reader left in the stored secrets would come back in new blocks.
+- `--old-password` and `--exclude-credential` stop everything if they match nothing (a typo). Old passwords are
+  always asked for, never taken from the pinentry cache.
 - A file is rotated completely or not at all. It stays as it is, and the exit code is 13, if something in
   it doesn't open, was modified, or is missing from its document header (`--accept-missing` if you deleted
-  blocks on purpose), or if what you loaded couldn't open the result (`--allow-lockout`).
+  blocks on purpose), or if what you loaded couldn't open the result with the same content (`--allow-lockout` skips
+  that check). Also if there is texcreted data outside of complete blocks, such as built HTML, which rotate
+  can't handle: rebuild the site instead.
 - v3 self-contained blocks stay so; all others, v2 and separate batches included, end up under one document
-  header. `--per-block` and `--per-document` choose one layout.
+  header. `--per-block` and `--per-document` choose one layout. So blocks of one file that had different
+  readers all get the same ones; "Newly readable by" lists who gains something. Text outside blocks doesn't change.
 - Rotate trusts what it can open. Anyone can encrypt for your public keys, and a whole old document (header
   and blocks) put back from history opens too. Review the file's history first.
 - Recipients in the lists are read from the file and not proof: keys and credentials are shown by ID,

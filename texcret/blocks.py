@@ -93,3 +93,11 @@ def open_block(f: Found, docs: Docs, secrets: t.Sequence[v3.Secret], passwords: 
     if res is None:
         raise ValueError("no matching secret")
     return res[1]
+
+
+def missing_blocks(found: t.Sequence[Found], docs: Docs) -> t.Dict[bytes, int]:
+    """How many blocks listed in each opened document header are not in the file. Counted per document:
+    a block of another document may reuse the ID of a deleted one."""
+    present = {(f.obj.doc_id, f.obj.block_id) for f in found if f.is_doc_block}
+    counts = {i: len({b for b in doc.block_ids if (i, b) not in present}) for i, doc in docs.items() if doc is not None}
+    return {i: n for i, n in counts.items() if n}

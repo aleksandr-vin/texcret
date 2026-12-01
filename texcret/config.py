@@ -1,5 +1,6 @@
 """texcret.toml (#7): the current epoch and recipients file, so that every run uses the same ones."""
 
+import os
 import tomllib
 import typing as t
 from dataclasses import dataclass
@@ -28,8 +29,8 @@ def load(path: Path) -> Config:
     """ValueError if it is not exactly what we understand: a mistyped key must not change who can read."""
     try:
         data = tomllib.loads(path.read_bytes().decode("utf-8-sig"))
-    except (OSError, ValueError) as e:  # TOMLDecodeError and UnicodeDecodeError are ValueErrors
-        raise ValueError(f"{path}: can't be read ({e})") from None
+    except (OSError, ValueError, RecursionError) as e:  # TOMLDecodeError and UnicodeDecodeError are ValueErrors
+        raise ValueError(f"{path}: can't be read ({str(e)!r})") from None
     unknown = set(data) - {"epoch", "recipients"}
     if unknown:
         raise ValueError(f"{path}: unknown setting {', '.join(map(repr, sorted(unknown)))} (known: epoch, recipients)")
@@ -39,18 +40,38 @@ def load(path: Path) -> Config:
     if recipients is not None:
         if not isinstance(recipients, str) or not recipients:
             raise ValueError(f"{path}: recipients must be a file name")
-        recipients = path.parent / recipients
-        if not recipients.is_file():
-            raise ValueError(f"{path}: recipients file {recipients} not found")
+        name, recipients = recipients, path.parent / recipients
+        try:
+            ok = recipients.is_file()
+        except (OSError, ValueError):  # too long, or a NUL
+            ok = False
+        if not ok:
+            raise ValueError(f"{path}: recipients file {name!r} not found")
     return Config(path, epoch, recipients)
 
 
+def _check_owner(path: Path) -> None:
+    """Like git's safe.directory: a config another user left (in /tmp, say) must not pick our readers."""
+    if hasattr(os, "geteuid") and path.lstat().st_uid not in (os.geteuid(), 0):
+        raise ValueError(f"{path} belongs to another user; pass --config {NAME} to use it, or --no-config")
+
+
 def find(start: Path) -> t.Optional[Path]:
-    """texcret.toml in `start`, or above it within the same git repository (never outside one)."""
+    """texcret.toml in `start`, or above it within the same git repository (never outside one).
+    ValueError if there is one that can't be trusted or isn't a file."""
     start = start.resolve()
     dirs = [start, *start.parents]
-    root = next((i for i, d in enumerate(dirs) if (d / ".git").exists()), 0)
-    return next((d / NAME for d in dirs[: root + 1] if (d / NAME).is_file()), None)
+    root = next((i for i, d in enumerate(dirs) if os.path.lexists(d / ".git")), 0)
+    for i, d in enumerate(dirs[: root + 1]):
+        path = d / NAME
+        if os.path.lexists(path):
+            if not path.is_file():
+                raise ValueError(f"{path} is not a file")
+            _check_owner(path)
+            if i:
+                _check_owner(dirs[root] / ".git")
+            return path
+    return None
 
 
 def resolve(
@@ -59,7 +80,10 @@ def resolve(
     """(epoch, recipients file): the command line first, then texcret.toml, then the defaults."""
     if path and no_config:
         raise ValueError("--config and --no-config don't go together")
-    path = path or (None if no_config else find(Path.cwd()))
+    try:
+        path = path or (None if no_config else find(Path.cwd()))
+    except OSError as e:
+        raise ValueError(f"can't look for {NAME} ({type(e).__name__}); pass --config or --no-config") from None
     cfg = load(path) if path else Config()
     if cfg.path:
         typer.echo(f"Using {cfg.path}")

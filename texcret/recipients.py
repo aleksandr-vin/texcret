@@ -60,8 +60,8 @@ def load(path: Path) -> t.List[v3.PublicKey]:
             key = parse(fields[0], label)
             # `texcret public-key` and enroll.html end the line with the key ID: a key swapped under
             # its old ID must not pass a quick review
-            for note in (comment.strip(), label):
-                if re.fullmatch("[0-9a-fA-F]{16}", note) and note.lower() != key.id.hex():
+            for note in re.findall("(?<![0-9A-Za-z])[0-9a-fA-F]{16}(?![0-9A-Za-z])", f"{label} {comment}"):
+                if note.lower() != key.id.hex():
                     raise ValueError(f"the key ID is {key.id.hex()}, not {note}")
         except ValueError as e:
             raise ValueError(f"{path}:{n}: {e}") from None

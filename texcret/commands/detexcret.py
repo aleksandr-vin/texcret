@@ -35,15 +35,12 @@ def process_texcreted_blocks(
     counter = itertools.count(1)
     out: t.Dict[int, str] = {}  # index in found -> replacement
     still_encrypted: t.Set[bytes] = set()  # doc ids with a block left as is
-    present: t.Set[bytes] = set()  # block ids seen
 
     for i, f in enumerate(found):
         if f.is_header:
             continue
         n = next(counter)
         try:
-            if f.is_doc_block:
-                present.add(f.obj.block_id)
             pt = blocks.open_block(f, docs, storage_secrets, used_passwords)
             out[i] = "{% texcret %}" + pt.decode(encoding="utf-8") + "{% endtexcret %}"
             print(f"[green]✓[/green] Detexcreted block #{n} ({len(pt)} bytes)")
@@ -54,18 +51,12 @@ def process_texcreted_blocks(
 
     # A block that didn't even parse might belong to any document: keep every header.
     unreadable = any(f.obj is None for f in found)
-    warned: t.Set[bytes] = set()
+    for n in blocks.missing_blocks(found, docs).values():
+        typer.secho(f"Warning: {n} block(s) listed in the document header are missing from {in_path}", fg="yellow")
     for i, f in enumerate(found):
         if not f.is_header:
             continue
         doc = docs.get(f.obj.doc_id)
-        missing = [b for b in f.obj.block_ids if b not in present]
-        if doc is not None and missing and f.obj.doc_id not in warned:
-            warned.add(f.obj.doc_id)
-            typer.secho(
-                f"Warning: {len(missing)} block(s) listed in the document header are missing from {in_path}",
-                fg="yellow",
-            )
         if doc is not None and f.obj.doc_id not in still_encrypted and not unreadable:
             out[i] = ""  # nothing left that needs it
 
