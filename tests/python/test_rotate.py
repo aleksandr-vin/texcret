@@ -732,7 +732,7 @@ def test_too_many_blocks_is_an_error_not_a_crash():
 def test_leftover_ciphertext_fails(cwd, loaded):
     good = make(cwd / "a.md", tb("one"), PKS[:1]).read_text()
     loaded["secrets"] = [KEMS[0]]
-    for text in (good.rsplit("[Texcret end]", 1)[0], good + "[Texcret start]: #\n", "<p>VFhDMwAAAwE</p>", "WUtMQjIA"):
+    for text in (good.rsplit("[Texcret end]", 1)[0], good.split("#", 1)[1], "<p>VFhDMwAA" + "A" * 60 + "</p>", "x\nWUtMQjIA" + "A" * 60):
         f = cwd / "b.md"
         f.write_text(text)
         for flag in ("--in-file", "--dry-run"):
@@ -874,3 +874,145 @@ def test_security_key_proves_the_result_after_an_old_password(cwd, soft_key):
     assert run(*args).exit_code == 13  # nothing loaded opens the result
     r = run(*args, *sk)
     assert r.exit_code == 0, r.output
+
+
+# ---------- what the second review found ----------
+
+
+def test_prose_about_texcret_is_not_ciphertext(cwd, loaded):
+    prose = "Blocks start with `[Texcret start]: #` and `VFhDMwAA` (v3) or WUtMQjIA....\n\n"
+    f = cwd / "a.md"
+    loaded["secrets"] = [KEMS[0]]
+    g = cwd / "b.md"
+    g.write_text(prose)
+    r = run(g, "--in-file", "--recipients", rfile(cwd, 0))
+    assert r.exit_code == 0 and "Nothing to do" in r.output
+    f.write_text("`VFhDMwAA...` and " + make(cwd / "c.md", tb("x"), PKS[:1]).read_text())
+    assert run(f, "--in-file", "--recipients", rfile(cwd, 0)).exit_code == 0
+
+
+def test_a_result_never_replaces_another_input(cwd, loaded):
+    a, b = make(cwd / "a.md", tb("a"), PKS[:1]), make(cwd / "a.md.rotated", tb("other"), PKS[:1])
+    before = b.read_bytes()
+    loaded["secrets"] = [KEMS[0]]
+    r = run(a, b, "--recipients", rfile(cwd, 0))
+    assert r.exit_code == 11 and b.read_bytes() == before and not (cwd / "a.md.rotated.rotated").exists()
+
+
+def test_outputs_that_differ_only_in_case(cwd, loaded):
+    for d, n in (("a", "I.md"), ("b", "i.md")):
+        (cwd / d).mkdir()
+        make(cwd / d / n, tb(d), PKS[:1])
+    loaded["secrets"] = [KEMS[0]]
+    assert run("a/I.md", "b/i.md", "--out-dir", cwd / "out", "--recipients", rfile(cwd, 0)).exit_code == 11
+
+
+def test_a_link_and_its_target_together(cwd, loaded):
+    f = make(cwd / "a.md", tb("one"), PKS[:1])
+    (cwd / "l.md").symlink_to(f)
+    before = f.read_bytes()
+    loaded["secrets"] = [KEMS[0]]
+    assert run(f, "l.md", "--in-file", "--recipients", rfile(cwd, 0)).exit_code == 11 and f.read_bytes() == before
+
+
+@pytest.mark.parametrize("nl", ["\n", "\r\n"])
+@pytest.mark.parametrize("n", [2, 3])
+def test_several_headers_that_go_do_not_join_lines(cwd, loaded, nl, n):
+    empty = "".join(blocks.to_markdown(v3.Doc.new(PKS[:1], []).header([])) for _ in range(n))
+    sealed = blocks.to_markdown(v3.seal(b"x", "---", PKS[:1], []))
+    f = cwd / "a.md"
+    f.write_bytes(("# Title" + empty + "Intro" + sealed).replace("\n", nl).encode())
+    loaded["secrets"] = [KEMS[0]]
+    assert run(f, "--in-file", "--recipients", rfile(cwd, 0)).exit_code == 0
+    assert f.read_bytes().decode().startswith(f"# Title{nl}Intro{nl}[Texcret start]")
+
+
+def test_hard_links_are_mentioned(cwd, loaded):
+    f = make(cwd / "a.md", tb("one"), PKS[:1])
+    os.link(f, cwd / "b.md")
+    loaded["secrets"] = [KEMS[0]]
+    assert "other hard links" in run(f, "--in-file", "--recipients", rfile(cwd, 0)).output
+
+
+def test_a_stored_old_password_used_nowhere_is_fine(cwd, loaded):
+    f = make(cwd / "a.md", tb("one"), [], [STRONG2])
+    loaded["passwords"] = [STRONG, STRONG2]
+    r = run(f, "--in-file", "--old-password", STRONG)
+    assert r.exit_code == 0 and len(rot.who_in(blocks.scan(f.read_text())[0].blob)) == 1
+
+
+def test_stored_secrets_are_opened_next_to_an_old_password(cwd, loaded):
+    f = make(cwd / "a.md", tb("one"), PKS[:1], [STRONG])
+    loaded["secrets"] = [KEMS[0]]
+    args = (f, "--in-file", "--recipients", rfile(cwd, 0), "--old-password", STRONG)
+    assert run(*args).exit_code == 13 and loaded["kw"] is None
+    assert run(*args, "--password", "unlock").exit_code == 0
+
+
+def test_excluding_a_credential_that_is_only_in_the_file(cwd, loaded):
+    a, b = prf_key(), prf_key(cred=b"cred-two")
+    f = make(cwd / "a.md", tb("one"), [a, b])
+    loaded["secrets"] = [a]
+    assert run(f, "--in-file", "--exclude-credential", b.cred_hash.hex()).exit_code == 0
+
+
+def test_an_epoch_bump_adds_nobody(cwd, loaded):
+    old, new = prf_key(1), prf_key(2)
+    f = make(cwd / "a.md", tb("one"), [old])
+    loaded["secrets"] = [old, new]
+    r = run(f, "--in-file", "--epoch", "2")
+    assert r.exit_code == 0 and "Newly readable" not in r.output
+
+
+def test_out_of_memory_is_one_file_not_a_crash(cwd, loaded, monkeypatch):
+    f = make(cwd / "a.md", tb("one"), PKS[:1])
+    loaded["secrets"] = [KEMS[0]]
+    monkeypatch.setattr(v3.Doc, "new", lambda *a, **k: (_ for _ in ()).throw(MemoryError()))
+    r = run(f, "--in-file", "--recipients", rfile(cwd, 0))
+    assert r.exit_code == 13 and "MemoryError" in r.output
+
+
+def test_an_old_password_of_a_modified_file_is_not_called_a_typo(cwd, loaded):
+    blob = bytearray(v3.seal(b"one", "n", [], [STRONG]))
+    blob[-1] ^= 1
+    f = raw(cwd / "a.enc", bytes(blob))
+    good = make(cwd / "g.md", tb("g"), [], [STRONG2])
+    loaded["passwords"] = [STRONG2]
+    r = run(f, good, "--in-file", "--old-password", STRONG)
+    assert r.exit_code == 13 and "typo" not in r.output and "Rotated" in r.output
+
+
+def test_an_old_password_that_cannot_be_tried(cwd, loaded, monkeypatch):
+    f = make(cwd / "a.md", tb("one"), [], [STRONG])
+    loaded["passwords"] = [STRONG2]
+    monkeypatch.setattr(v3, "argon2id", lambda *a: (_ for _ in ()).throw(MemoryError()))
+    r = run(f, "--in-file", "--old-password", STRONG)
+    assert r.exit_code == 11 and "could not be tried" in r.output
+
+
+def test_config_owner_root_and_recipients(cwd, monkeypatch):
+    rfile(cwd, 0)
+    (cwd / "texcret.toml").write_text('recipients = "recipients.txt"\n')
+    lstat = config.Path.lstat
+
+    def owned(name, uid):
+        class St:
+            st_uid = uid
+
+        monkeypatch.setattr(config.Path, "lstat", lambda self: St if self.name == name else lstat(self))
+
+    owned("texcret.toml", 0)
+    assert config.find(cwd)
+    owned("recipients.txt", os.geteuid() + 1)
+    with pytest.raises(ValueError, match="another user"):
+        config.resolve(None, False, None, None)
+    assert config.resolve(cwd / "texcret.toml", False, None, None)[1]  # named: trusted
+
+
+def test_hostile_recipients_file_name(cwd):
+    name = "r\x1b[2J.txt"
+    (cwd / name).write_text("junk\n")
+    (cwd / "texcret.toml").write_text('recipients = "r\\u001b[2J.txt"\n')
+    with pytest.raises(ValueError) as e:
+        recipients.prepare(config.resolve(None, False, None, None)[1], None, lambda m: None)
+    assert "\x1b" not in str(e.value)

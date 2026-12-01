@@ -3,6 +3,7 @@ import re
 import stat
 import tempfile
 import typing as t
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,16 +13,12 @@ from argon2.exceptions import HashingError
 
 from texcret import blocks, config, passwords, prf, recipients, v3
 from texcret.constants import MAGIC2, MAGIC3, TEXCRET_BLOCK_RE, TEXCRETED_BLOCK_RE
+from texcret.display import shown
 from texcret.utils import ask_passwords, open_blob, parse_header_v2, prep_secrets
 
 
 def red(msg: str) -> None:
     typer.secho(msg, fg="red")
-
-
-def shown(path: Path) -> str:
-    """A path for the terminal: no escape sequences, no broken characters."""
-    return "".join(c if c.isprintable() else c.encode("unicode_escape", "surrogatepass").decode() for c in str(path))
 
 
 # ---------- who can read ----------
@@ -120,9 +117,12 @@ def read(path: Path) -> t.Optional[Source]:
         return Source(path, blob=data, data=data)
     text = data.decode("utf-8")
     found = blocks.scan(text)
-    rest = "".join(TEXCRETED_BLOCK_RE.split(text)[::2])  # all but the blocks' contents
-    if re.search(r"VFhDMwAA|WUtMQjIA|(?i:\[\s*Texcret\s*(start|end)\s*\]:)", rest):
-        raise ValueError("it has texcreted data outside of complete [Texcret start] ... [Texcret end] blocks")
+    # A lost marker, or built HTML: not ours to rotate, but not "nothing encrypted" either.
+    spans = [f.match.span() for f in found]
+    for m in re.finditer(r"(?:VFhDMwAA|WUtMQjIA)[A-Za-z0-9+/]{40}", text):
+        if not any(a <= m.start() < b for a, b in spans):
+            line = text.count("\n", 0, m.start()) + 1
+            raise ValueError(f"line {line} has texcreted data outside of complete [Texcret start] ... [Texcret end] blocks")
     return Source(path, data=data, text=text, found=found) if found else None
 
 
@@ -237,27 +237,40 @@ def rotate_text(src: Source, opener: Opener, writer: Writer) -> str:
             before = first
 
     out: t.List[str] = []
+    gap = ""  # the line break that a removed header took with it
+
+    def emit(piece: str) -> None:
+        nonlocal gap
+        if piece:
+            if gap and out and out[-1][-1] != "\n" and piece[0] not in "\r\n":
+                out.append(gap)  # don't join two lines
+            gap = ""
+            out.append(piece)
+
     last = 0
     for i, f in enumerate(src.found):
         m = f.match
         nl = "\r\n" if "\r\n" in m.group(0) else "\n"
         if i not in new:  # a header that goes
             start, end = _span(text, m)
-            out.append(text[last:start])
-            if text[:start][-1:] not in ("", "\n") and text[end : end + 1] not in ("", "\n", "\r"):
-                out.append(nl)  # don't join two lines
+            emit(text[last:start])
+            if text[start] in "\r\n" or text[end - 1] == "\n":
+                gap = nl
             last = end
             continue
         if i == before:
             start = m.start() + (text[m.start()] == "\n")
-            out += [text[last:start], "" if start == 0 or text[start - 1] == "\n" else nl]
-            out.append(blocks.to_markdown(header, writer.pretty).strip().replace("\n", nl) + nl + nl)
+            emit(text[last:start])
+            emit("" if start == 0 or text[start - 1] == "\n" else nl)
+            emit(blocks.to_markdown(header, writer.pretty).strip().replace("\n", nl) + nl + nl)
             last = start
         body = blocks.to_markdown(new[i], writer.pretty).replace("\n", nl)
         inner = TEXCRETED_BLOCK_RE.search(body).group(1)
-        out += [text[last : m.start(1)], inner]
+        emit(text[last : m.start(1)])
+        emit(inner)
         last = m.end(1)
-    result = "".join([*out, text[last:]])
+    emit(text[last:])
+    result = "".join(out)
     if writer.check:
         opener.prove(
             [p for p in plain if p is not None],
@@ -297,12 +310,23 @@ def save(src: Source, dst: Path, data: bytes) -> None:
 
 
 def opens(blob: bytes, password: str) -> bool:
+    """Whether the password is a recipient, even if the rest was modified. KdfError if it can't be tried."""
+    obj: t.Any = parse_header_v2(blob) if not v3.is_v3(blob) else v3.parse(blob)
     try:
-        if v3.is_v3(blob) and isinstance(obj := v3.parse(blob), v3.DocHeader):
+        if isinstance(obj, v3.DocHeader):
             return v3.unlock_doc(obj, [], [password]) is not None
+        if isinstance(obj, v3.DocBlock):
+            return False
         return open_blob(blob, [], [password]) is not None
-    except ValueError:
-        return False
+    except v3.KdfError:
+        raise
+    except ValueError:  # opened, but the authentication of what is inside failed
+        return True
+
+
+def same_file(path: Path) -> str:
+    """For comparing paths; macOS and Windows ignore case and Unicode form."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", str(path)).casefold())
 
 
 # ---------- command ----------
@@ -428,9 +452,12 @@ def rotate(
         raise typer.Exit(13 if failed else 0)
 
     dsts = {s.path: s.path if in_file else (out_dir or s.path.parent) / (s.path.name + ".rotated") for s in sources}
-    real = [d.resolve() if in_file else d.parent.resolve() / d.name for d in dsts.values()]
+    real = [same_file(d.resolve() if in_file else d.parent.resolve() / d.name) for d in dsts.values()]
     if len(set(real)) < len(real):
         red("Two of the files would be written to the same place; rotate them separately.")
+        raise typer.Exit(11)
+    if not in_file and set(real) & {same_file(p.resolve()) for p in paths}:
+        red("The result of one file would replace another one given; leave out old .rotated files, or use --out-dir.")
         raise typer.Exit(11)
 
     # never from the cache: that could answer with a password retired earlier
@@ -459,7 +486,12 @@ def rotate(
         red(f"--exclude-credential {min(excluded - known)}: no such credential here")
         raise typer.Exit(11)
     for n, p in enumerate(old, start=1):
-        if p not in used_passwords and not any(opens(b, p) for s in sources for b in s.holders):
+        try:
+            match = p in used_passwords or any(opens(b, p) for s in sources for b in s.holders)
+        except v3.KdfError as e:
+            red(f"--old-password #{n}: {e}; nothing was rotated.")
+            raise typer.Exit(11) from None
+        if not match:
             red(f"--old-password #{n} opens nothing here and isn't among the loaded passwords (a typo?); nothing was rotated.")
             raise typer.Exit(11)
     write_secrets: t.List[v3.Secret] = list(public_keys)

@@ -325,7 +325,8 @@ recipients = "recipients.txt"   # relative to this file
 `texcret`, `encrypt`, `rotate` and `load-secrets` (epoch only) read it from the current directory, or
 from a directory above within the same git repository, and print its path. The directory you run in
 counts, not where the files are, so use `--no-config` in a checkout you don't trust. One that belongs to
-another user is refused unless named with `--config`. `--epoch` and `--recipients`
+another user (it, its recipients file, or the `.git` above you; also under `sudo`, and in CI containers that
+run as another user) is refused unless named with `--config`. `--epoch` and `--recipients`
 win over it, `--config FILE` picks another, `--no-config` ignores it. Anything unknown in it is an error.
 Like `recipients.txt`, **it decides who can read**: review changes to it.
 
@@ -354,13 +355,13 @@ To remove a reader:
   for several, use public keys. Rotate lists each recipient that is gone ("No longer readable by").
 - With `--password` or `--security-key`, `texcret` and `encrypt` (and the `texcret` pre-commit hook) add what
   is loaded even with a recipients file. So a reader left in the stored secrets would come back in new blocks.
-- `--old-password` and `--exclude-credential` stop everything if they match nothing (a typo). Old passwords are
+- `--old-password` and `--exclude-credential` stop everything if they match nothing (a typo); `--dry-run` doesn't check them. Old passwords are
   always asked for, never taken from the pinentry cache.
 - A file is rotated completely or not at all. It stays as it is, and the exit code is 13, if something in
   it doesn't open, was modified, or is missing from its document header (`--accept-missing` if you deleted
   blocks on purpose), or if what you loaded couldn't open the result with the same content (`--allow-lockout` skips
-  that check). Also if there is texcreted data outside of complete blocks, such as built HTML, which rotate
-  can't handle: rebuild the site instead.
+  that check). Also if it finds texcreted data outside of complete blocks, such as built HTML, which rotate
+  can't handle (rebuild the site instead). That check is a heuristic.
 - v3 self-contained blocks stay so; all others, v2 and separate batches included, end up under one document
   header. `--per-block` and `--per-document` choose one layout. So blocks of one file that had different
   readers all get the same ones; "Newly readable by" lists who gains something. Text outside blocks doesn't change.

@@ -54,6 +54,14 @@ def test_texcret_then_detexcret_roundtrip_password(tmp_path):
     assert dec.read_text(encoding="utf-8") == DOC
 
 
+def test_a_lone_start_marker_in_prose_is_an_error_not_a_crash(tmp_path):
+    src = tmp_path / "doc.md"
+    src.write_text("Blocks start with `[Texcret start]: #`.\n" + DOC)
+    with pytest.raises(ValueError, match="without its end"):
+        process_texcret_blocks(src, src, [], ["roundtrip password"], pretty=True)
+    assert "Secret line 1" in src.read_text()  # untouched
+
+
 def test_texcret_per_block_roundtrip(tmp_path):
     src = tmp_path / "doc.md"
     src.write_text(DOC, encoding="utf-8")

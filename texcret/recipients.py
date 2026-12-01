@@ -9,6 +9,7 @@ import unicodedata
 from pathlib import Path
 
 from . import v3, xwing
+from .display import shown
 
 PREFIX = "texcret1pq"
 CHECK_LEN = 4
@@ -45,12 +46,12 @@ def load(path: Path) -> t.List[v3.PublicKey]:
     try:
         content = path.read_bytes().decode("utf-8-sig")
     except (OSError, UnicodeDecodeError) as e:
-        raise ValueError(f"{path}: can't be read ({type(e).__name__})") from None
+        raise ValueError(f"{shown(path)}: can't be read ({type(e).__name__})") from None
     keys: t.Dict[v3.PublicKey, None] = {}
     for n, line in enumerate(content.split("\n"), start=1):
         line = line.removesuffix("\r")
         if any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") and c != "\t" for c in line):
-            raise ValueError(f"{path}:{n}: control or invisible character")
+            raise ValueError(f"{shown(path)}:{n}: control or invisible character")
         text, _, comment = line.partition("#")
         fields = text.split(None, 1)
         if not fields:
@@ -64,10 +65,10 @@ def load(path: Path) -> t.List[v3.PublicKey]:
                 if note.lower() != key.id.hex():
                     raise ValueError(f"the key ID is {key.id.hex()}, not {note}")
         except ValueError as e:
-            raise ValueError(f"{path}:{n}: {e}") from None
+            raise ValueError(f"{shown(path)}:{n}: {e}") from None
         keys.setdefault(key)
     if not keys:
-        raise ValueError(f"{path}: no recipients")
+        raise ValueError(f"{shown(path)}: no recipients")
     return list(keys)
 
 
@@ -101,7 +102,7 @@ def prepare(
     actual = fingerprint(keys)
     echo(f"Recipients fingerprint: {actual}")
     if expected is not None and expected.strip().lower() != actual:
-        raise ValueError(f"{path}: the recipients fingerprint is not the expected {expected.strip()}; not encrypting")
+        raise ValueError(f"{shown(path)}: the recipients fingerprint is not the expected {expected.strip()}; not encrypting")
     return keys
 
 

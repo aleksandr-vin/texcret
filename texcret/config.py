@@ -9,6 +9,7 @@ from pathlib import Path
 import typer
 
 from . import prf
+from .display import shown
 
 NAME = "texcret.toml"
 CONFIG_OPTION = typer.Option(
@@ -30,30 +31,30 @@ def load(path: Path) -> Config:
     try:
         data = tomllib.loads(path.read_bytes().decode("utf-8-sig"))
     except (OSError, ValueError, RecursionError) as e:  # TOMLDecodeError and UnicodeDecodeError are ValueErrors
-        raise ValueError(f"{path}: can't be read ({str(e)!r})") from None
+        raise ValueError(f"{shown(path)}: can't be read ({str(e)!r})") from None
     unknown = set(data) - {"epoch", "recipients"}
     if unknown:
-        raise ValueError(f"{path}: unknown setting {', '.join(map(repr, sorted(unknown)))} (known: epoch, recipients)")
+        raise ValueError(f"{shown(path)}: unknown setting {', '.join(map(repr, sorted(unknown)))} (known: epoch, recipients)")
     epoch, recipients = data.get("epoch"), data.get("recipients")
     if epoch is not None and (type(epoch) is not int or not 0 <= epoch < 2**32):
-        raise ValueError(f"{path}: epoch must be a whole number, 0 to {2**32 - 1}")
+        raise ValueError(f"{shown(path)}: epoch must be a whole number, 0 to {2**32 - 1}")
     if recipients is not None:
         if not isinstance(recipients, str) or not recipients:
-            raise ValueError(f"{path}: recipients must be a file name")
+            raise ValueError(f"{shown(path)}: recipients must be a file name")
         name, recipients = recipients, path.parent / recipients
         try:
             ok = recipients.is_file()
         except (OSError, ValueError):  # too long, or a NUL
             ok = False
         if not ok:
-            raise ValueError(f"{path}: recipients file {name!r} not found")
+            raise ValueError(f"{shown(path)}: recipients file {name!r} not found")
     return Config(path, epoch, recipients)
 
 
 def _check_owner(path: Path) -> None:
     """Like git's safe.directory: a config another user left (in /tmp, say) must not pick our readers."""
     if hasattr(os, "geteuid") and path.lstat().st_uid not in (os.geteuid(), 0):
-        raise ValueError(f"{path} belongs to another user; pass --config {NAME} to use it, or --no-config")
+        raise ValueError(f"{shown(path)} belongs to another user; pass --config FILE to use a {NAME} anyway, or --no-config")
 
 
 def find(start: Path) -> t.Optional[Path]:
@@ -66,7 +67,7 @@ def find(start: Path) -> t.Optional[Path]:
         path = d / NAME
         if os.path.lexists(path):
             if not path.is_file():
-                raise ValueError(f"{path} is not a file")
+                raise ValueError(f"{shown(path)} is not a file")
             _check_owner(path)
             if i:
                 _check_owner(dirs[root] / ".git")
@@ -80,13 +81,17 @@ def resolve(
     """(epoch, recipients file): the command line first, then texcret.toml, then the defaults."""
     if path and no_config:
         raise ValueError("--config and --no-config don't go together")
+    named = path is not None
     try:
         path = path or (None if no_config else find(Path.cwd()))
     except OSError as e:
         raise ValueError(f"can't look for {NAME} ({type(e).__name__}); pass --config or --no-config") from None
     cfg = load(path) if path else Config()
+    if cfg.recipients and not recipients and not named:
+        _check_owner(cfg.recipients)
+        _check_owner(cfg.recipients.resolve())
     if cfg.path:
-        typer.echo(f"Using {cfg.path}")
+        typer.echo(f"Using {shown(cfg.path)}")
     if epoch is None:
         epoch = prf.DEFAULT_EPOCH if cfg.epoch is None else cfg.epoch
     return epoch, recipients or cfg.recipients

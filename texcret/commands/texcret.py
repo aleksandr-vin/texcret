@@ -146,6 +146,9 @@ def process_texcret_blocks(
         # Manifest: this document's blocks in file order. Old blocks count only if the
         # header already listed them, so stale or copied blocks never become valid.
         mine = [f for f in blocks.scan(new_text) if f.is_doc_block and f.obj.doc_id == doc.doc_id]
+        if not new_ids <= {f.obj.block_id for f in mine}:
+            # e.g. prose with a start marker and no end marker, before a block
+            raise ValueError("a [Texcret start] marker without its end is in the way of a new block")
         manifest = []
         for f in mine:
             if f.obj.block_id in new_ids or f.obj.block_id in doc.block_ids:
