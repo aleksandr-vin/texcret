@@ -1,11 +1,18 @@
 """The documents' links resolve, and the numbers in them are the code's (#9)."""
 
+import base64
+import importlib
+import math
 import re
 
 import pytest
+import typer
+from typer.testing import CliRunner
 
 from conftest import ROOT
-from texcret import passwords, v3
+from texcret import passwords, prf, utils, v3
+from texcret.cli import app
+from texcret.constants import MAGIC2, MAGIC3
 
 DOCS = ["README.md", "SECURITY.md", "FORMAT.md"]
 read = lambda name: (ROOT / name).read_text(encoding="utf-8")
@@ -55,6 +62,78 @@ def test_record_sizes():
 
 def test_the_security_document_has_the_codes_numbers():
     text = read("SECURITY.md")
-    assert passwords.DEFAULT_WORDS == 6 and "6 words (77 bits)" in text
-    assert "64 MiB, 3 passes" in text and v3.ARGON2_DEFAULT.memory_kib == 65536 and v3.ARGON2_DEFAULT.iterations == 3
-    assert f"{v3.PBKDF2_ITERATIONS:,}" in text
+    a = v3.ARGON2_DEFAULT
+    assert f"({a.memory_kib // 1024} MiB, {a.iterations} passes)" in text and f"({v3.PBKDF2_ITERATIONS:,}" in text
+    bits = math.log2(7776)
+    assert f"{passwords.DEFAULT_WORDS} words ({int(passwords.DEFAULT_WORDS * bits)} bits)" in text
+    for words, n in re.findall(r"--words (\d+)` \((\d+) bits\)", text):
+        assert int(int(words) * bits) == int(n)
+    assert "(mode 0600)" in text and f"use up the {prf.MAX_EPOCHS} epochs" in re.sub(r"\s+", " ", text)
+
+
+JS = (ROOT / "public/texcret.js").read_text(encoding="utf-8")
+
+
+def test_labels_and_limits_are_in_the_format_and_in_both_implementations():
+    text = re.sub(r"\s+", " ", read("FORMAT.md"))
+    py = "".join((ROOT / "texcret" / f).read_text(encoding="utf-8") for f in ("prf.py", "v3.py", "xwing.py", "recipients.py", "constants.py"))
+    for label in ("texcret/epoch/", "texcret/kem/v1", "texcret1pq", "texcret/v3/prf-wrap", "texcret/v3/xwing-wrap",
+                  "texcret/v3/header-mac", "texcret/v3/block-key", "YK-largeBlob-text", "WebAuthn PRF"):
+        assert label in text and label in py and label in JS, label
+    assert f"most {prf.MAX_EPOCHS} epochs at once" in text and f"MAX_EPOCHS: {prf.MAX_EPOCHS}," in JS
+    assert f"MAX_RECIPIENTS: {v3.MAX_RECIPIENTS}," in JS
+    for magic in (MAGIC2, MAGIC3):
+        assert f"`{base64.b64encode(magic).decode()}`" in text
+    a = v3.ARGON2_DEFAULT
+    assert f"{{ memoryKib: {a.memory_kib // 1024} * 1024, iterations: {a.iterations}, parallelism: {a.parallelism} }}" in JS
+
+
+COMMANDS = typer.main.get_command(app).commands
+
+
+@pytest.mark.parametrize("doc", DOCS)
+def test_commands_and_options_exist(doc):
+    text = read(doc)
+    code = re.findall(r"`([^`\n]+)`", text) + re.findall(r"^ {4}(\S.*)$", text, flags=re.M)
+    every = {o for c in COMMANDS.values() for p in c.params for o in p.opts + p.secondary_opts}
+    every |= {"--version"}
+    for line in code:
+        line = line.split("#")[0]
+        m = re.match(r"(?:uv run )?texcret ([a-z-]+)\b(.*)", line)
+        if m and m[1] in COMMANDS:
+            known = {o for p in COMMANDS[m[1]].params for o in p.opts + p.secondary_opts}
+            assert set(re.findall(r"(?<!\S)--[a-z-]+", m[2])) <= known, line
+        elif m and not re.match(r"(uv run )?texcret (CLI|blocks?|text)", line):
+            assert m[1] in COMMANDS, line
+        elif line.startswith("--"):
+            assert set(re.findall(r"(?<!\S)--[a-z-]+", line)) <= every, line
+
+
+def test_the_recovery_commands_work(tmp_path, monkeypatch):
+    """SECURITY.md's, with nothing stored and only the passphrase."""
+    text = read("SECURITY.md")
+    part = text[text.index("### A passphrase recipient") : text.index("## Decisions")]
+    commands = [c.split()[1:] for c in re.findall(r"^ {4}(texcret .*)$", part, flags=re.M)]
+    assert [c[0] for c in commands] == ["encrypt", "texcret", "decrypt", "detexcret"]
+    monkeypatch.setattr(utils, "STATE_FILE", tmp_path / "none.json")
+    monkeypatch.setattr(utils, "call_pinentry_getpin", lambda *a, **k: "roman-crayon-glacial-stopped-unselfish-severity")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "file.txt").write_text("a file")
+    md = "Intro\n\n{% texcret %}a block{% endtexcret %}\n"
+    (tmp_path / "docs.md").write_text(md)
+    for i, c in enumerate(commands):
+        r = CliRunner().invoke(app, c)
+        assert r.exit_code == 0, (c, r.output)
+        if i == 1:
+            (tmp_path / "file.txt").unlink()
+            assert "a block" not in (tmp_path / "docs.md").read_text()
+    assert (tmp_path / "file.txt").read_text() == "a file" and (tmp_path / "docs.md").read_text() == md
+
+
+def test_list_secrets_hides_them(monkeypatch):
+    mod = importlib.import_module("texcret.commands.list_secrets")
+    monkeypatch.setattr(mod, "prep_secrets", lambda *a, **k: ([b"\x01" * 32], ["zq9 horse jw"]))
+    hidden = CliRunner().invoke(app, ["list-secrets"]).output
+    assert "zq9" not in hidden and "jw" not in hidden and "AQEB" not in hidden
+    shown = CliRunner().invoke(app, ["list-secrets", "--show-secrets"]).output
+    assert "zq9 horse jw" in shown and "AQEB" in shown

@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import typing as t
 
 import typer
@@ -40,11 +41,6 @@ def list_secrets(
         if show_secrets:
             print(str(i), "[S]", f"{secretB64!r}", secret.hex())
         else:
-            s = secretB64[:5] + "..." + secretB64[-5:]
-            print(str(i), "[S]", f"{s!r}")
+            print(str(i), "[S]", f"hash {hashlib.sha256(secret).hexdigest()[:8]} (--show-secrets to see it)")
     for i, storage_password in enumerate(used_passwords, start=1):
-        if show_secrets:
-            s = storage_password
-        else:
-            s = storage_password[:3] + "..." + storage_password[-2:]
-        print(str(i), "[P]", f"{s!r}")
+        print(str(i), "[P]", repr(storage_password) if show_secrets else "(hidden)")

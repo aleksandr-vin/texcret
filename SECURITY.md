@@ -12,10 +12,19 @@ exploited, leave the details out and ask for a private channel.
 
 - **The text of texcrets and the content of encrypted files**: AES-256-GCM, readable only with a key or password of
   one of its recipients. Ciphertext is meant to be public.
-- **Its integrity, against outsiders**: changing a byte of a v3 object, moving or retyping a recipient, or
-  copying a block from another document or an older version of it makes it fail to open. A deleted block gives
-  a warning, or stops `texcret rotate`. (The old v2 format only protects the ciphertext itself.)
-- **Keys of other epochs**, if an epoch key leaks.
+- **The bytes of each v3 object, against outsiders**: if one changes, or a recipient is moved or retyped, it
+  doesn't open. (In the old v2 format only the ciphertext is protected, not the header.)
+- **Which blocks belong to a document**, for blocks that share a document header (what `texcret texcret`
+  writes unless told otherwise): one copied from another document, or an older version of one, doesn't open. A
+  deleted one gives a warning, and stops `texcret rotate`. Their order isn't protected, nor that each is there
+  only once.
+- **Keys of other epochs**, if an epoch key leaks. This is only about PRF recipients: an **X-Wing key has no
+  epochs**. If its seed leaks, everything ever encrypted for that public key is readable, and a new epoch
+  changes nothing: enroll a new credential, replace the line in `recipients.txt`, and rotate.
+
+**Sealed texcrets are not bound to a place**: that is everything the pages encrypt, `--per-block`, and
+encrypted files. Whoever can change the text around them can swap, move, copy or delete them, or put an old
+one back, and each still opens without a warning.
 
 Not protected, and visible to anyone who has the ciphertext:
 
@@ -32,8 +41,9 @@ Not protected, and visible to anyone who has the ciphertext:
 | PRF credential | security key, or passkey provider | the hardware and its PIN, or the provider's account and devices |
 | Epoch keys, in a page | memory, non-extractable (on the bridge page also raw) | dropped when the page is hidden or closed |
 | X-Wing secret key | derived from the credential each time; raw in memory | the same; never stored or sent by the bridge |
-| Passwords | your head, a password manager, paper; in a page, memory until forgotten | their strength |
-| Secrets loaded into the CLI | `~/.config/texcrets/secrets.json` (mode 0600) | encrypted with a password (Argon2id) |
+| largeBlob secrets (legacy) | raw in a page's memory, **not** dropped when it is hidden; sent by the bridge | Forget everything, the end of a Decretex, or closing the page |
+| Passwords | your head, a password manager, paper; in a page, memory, as for largeBlob secrets | their strength |
+| Secrets loaded into the CLI: epoch keys, largeBlob secrets and **the passwords loaded on the bridge** | `~/.config/texcrets/secrets.json` (mode 0600), until you replace or delete it | encrypted with those passwords (Argon2id): the weakest one opens all of it, without the security key |
 | CLI passwords | pinentry's cache, if it has one (`--no-allow-external-password-cache`) | the operating system's keychain |
 | Plaintext | the page while it is shown; files after `detexcret` or `decrypt` | nothing: it is yours to look after |
 
@@ -46,15 +56,17 @@ A password given as a command-line argument can be seen by other processes and i
 
 They can keep it forever and work on it offline. Nothing is rate-limited.
 
-- With PRF or public-key recipients only, they have to break AES-256 or the key agreement.
-- **With a password recipient they can guess.** Each guess costs an Argon2id run (64 MiB, 3 passes); PBKDF2 (200,000
-  iterations) in texcrets from before that. Weak passwords are refused when encrypting, as far as zxcvbn can tell. One
-  guessable password recipient undoes all the others.
+- With PRF or public-key recipients only, they have to break the cryptography, the authenticator, or a passkey
+  provider's account.
+- **With a password recipient they can guess.** Each guess costs an Argon2id run (64 MiB, 3 passes); PBKDF2
+  (200,000 iterations) in texcrets from before that. Weak passwords are refused when encrypting, as far as
+  zxcvbn can tell, unless `--allow-weak-password` is given. Blocks added to a document keep its old password
+  recipients, with a warning if they are PBKDF2. One guessable password recipient undoes all the others.
 - **Nothing can be revoked.** `texcret rotate` protects only copies made after it. See
   [What rotation can't do](README.md#what-rotation-cant-do).
 
-They can also publish a changed copy of your page, and ask you to open it. WebAuthn keys work only on the
-origin they were made for, but a password typed there is theirs.
+They can also publish a changed copy of your page, and ask you to open it. WebAuthn keys work only for the host they
+were made for (and its subdomains), but a password typed there is theirs.
 
 ### Scripts on the page, or a replaced page
 
@@ -75,22 +87,32 @@ page](README.md#protecting-the-page).
 
 - **Whoever can change `recipients.txt` or `texcret.toml` decides who reads what is encrypted next.** Review
   changes like code, and pin `--recipients-fingerprint` where they can't change it.
+- **A public key can be swapped on its way to `recipients.txt`.** Compare the key ID with its owner over
+  another channel.
 - Anyone with your public keys can encrypt for you. A texcret that opens doesn't prove who wrote it.
 - Any recipient can write a valid new version of a document: its tag is a MAC, not a signature.
-- A whole file, or a whole document in it, can be deleted or put back to an older version unnoticed. Use
-  signed commits if that matters.
+- A whole file, a whole document in it, or a sealed texcret can be deleted or put back to an older version
+  unnoticed. Use signed commits if that matters.
 - A hostile texcret can cost time: limits are per object, and a page can have many. One with a copied
   credential hash can use up the 8 epochs that are read at once.
 
 ### A stolen or lost device
 
-- **Security key:** the thief needs its PIN (8 tries, then FIDO is locked and has to be reset, which destroys
-  the credentials). Remove it as a recipient and rotate; that doesn't reach copies made before.
+- **Security key:** the thief needs its PIN (at most 8 tries, then it has to be reset, which destroys the
+  credentials). Remove it as a recipient and rotate; that doesn't reach copies made before.
 - **Laptop, locked, disk encrypted:** nothing beyond that encryption.
 - **Laptop, with access to the files:** `secrets.json` can be attacked offline like any password recipient,
-  and what you detexcreted is there in plain, also in editor backups, swap, and Time Machine.
-- **Laptop, unlocked with a session open:** what is on the screen, cached passwords, and keys on an open page.
+  and what you detexcreted is there in plain, also in editor backups, swap, and Time Machine. Browsers may
+  keep what is in a text box (session restore, spell-check services), and so does the clipboard.
+- **Laptop, unlocked with a session open:** what is on the screen, cached passwords, and an open page: hiding
+  it drops PRF and X-Wing keys, but not passwords or text that is already shown. Reload or close it.
 - **A synced passkey's account** (iCloud, Google) taken over: the credential with it, so everything encrypted for it.
+
+### Whoever owns the domain next
+
+Browsers give a credential's keys to whoever serves its host name. A new owner of the domain, with a page you
+open and a touch, gets every epoch key and the X-Wing seed, for all the ciphertext they have kept. Keep the
+domain, or rotate to other credentials first; copies made before stay at risk.
 
 ### A compromised device or browser
 
@@ -107,12 +129,12 @@ Ciphertext that is public today can be stored and attacked later, so it has to h
 | Part | Against a quantum computer |
 |---|---|
 | AES-256-GCM, HKDF and HMAC-SHA256 | fine: Grover's algorithm leaves about 128 bits, and is hard to run in parallel |
-| PRF (CTAP `hmac-secret`: HMAC-SHA256 with a random 32-byte secret) | fine, as above |
-| X-Wing recipients | ML-KEM-768 and X25519 together: safe if **either** holds; X25519 alone would not be |
+| PRF: on security keys HMAC-SHA256 with a random 32-byte secret (CTAP `hmac-secret`); passkey providers may do it otherwise | fine, as above |
+| X-Wing recipients | ML-KEM-768 and X25519 together. A quantum computer breaks X25519, so this rests on ML-KEM; X25519 is there in case ML-KEM turns out to be weak today |
 | Argon2id | no known shortcut beyond Grover, which needs 64 MiB of quantum memory per try |
 | Passwords | in theory, half their bits. 6 words (77 bits) are plenty against today's attackers; for text that has to stay secret for decades take `texcret gen-passphrase --words 10` (129 bits) |
 | Release signatures (ECDSA P-256) | broken then, but they only matter when they are checked |
-| TLS, WebAuthn signatures | the same: an attacker then, not a recording from now, is what threatens them |
+| TLS to a public page, WebAuthn signatures | the same: an attacker then, not a recording from now, is what threatens them. What is private and sent over TLS (a push to a private repository) is another matter |
 
 **The channel between browser and authenticator isn't post-quantum.** A browser and a security key or phone
 agree on a key with ECDH on P-256, to protect the PIN, the PRF inputs and **the PRF results** ([CTAP
@@ -123,8 +145,8 @@ PIN/UV auth protocols 1 and 2). Whoever records that exchange now could compute 
 - **A passkey on the device itself** (Touch ID, Windows Hello): nothing leaves the device.
 - **A phone through a QR code ("hybrid"):** usually goes through a relay on the internet. That tunnel also
   uses P-256, and mixes in a secret from the QR code and a Bluetooth message. So a recording of the network
-  alone isn't enough, as long as nobody has the QR code or, for a linked phone, the stored link secret. It is
-  still the weakest of the three.
+  alone isn't enough, as long as nobody has the QR code or, for a linked phone, the link secret, which
+  computers store and may sync. It is still the weakest of the three.
 
 So for secrets that have to last, use a security key over USB or NFC, or a passkey on the device. A synced passkey is
 also only as post-quantum as its provider's synchronization.
@@ -136,15 +158,37 @@ There is no recovery service and no master key. If every recipient is lost, so i
 - **At least two authenticators** as recipients, kept in different places. Two credentials on the same
   security key are one. Resetting FIDO on a key destroys them all.
 - **Or a strong passphrase recipient, kept offline**: generated (`texcret gen-passphrase`), on paper, never
-  stored on a computer. It is the only one that works without the origin and without special hardware, and the
-  only one that can be guessed, so don't invent it yourself.
+  stored on a computer. It is the only one that works without the host name and without special hardware, and
+  the only one that can be guessed, so don't invent it yourself. Write it as it is printed (ASCII): passwords
+  are compared byte by byte, and an `é` can be typed in two ways. The commands are below.
 - **The origin is part of the key.** PRF credentials work only for the host name (RP ID) they were made for.
-  If you lose the domain, browsers won't use them (a security key still works over USB with the CLI and
-  `--origin`, a passkey doesn't).
+  A security key also works over USB with the CLI and `--origin`. Otherwise, to use them without the real
+  site, serve a copy of the pages from your own computer under that host name (a line in the hosts file, and a
+  certificate your browser trusts, as in [Running locally](README.md#running-locally)).
 - A platform passkey can disappear with the account or the device. Don't rely on one kind only.
 - Test it: open something with each recipient, and again after each rotation. `texcret rotate --dry-run` lists
-  the recipients.
-- Keep a copy of the texcret release you use; the format is documented, and old formats still open.
+  the recipients, as the file claims them: only opening proves it.
+- Keep a copy of the texcret release you use, with the packages in `uv.lock` (or the pages, with `vendor/`).
+  The format is documented, and old formats still open.
+
+### A passphrase recipient, and recovering with it
+
+`--arg-passwords` makes the given password itself a recipient (without it, it only opens the stored secrets), and
+`--no-force-secrets` goes on without stored secrets. To encrypt with the passphrase, besides what else you load:
+
+    texcret encrypt --arg-passwords --no-force-secrets --password - file.txt
+    texcret texcret --arg-passwords --no-force-secrets --password - --in-file docs.md
+
+Blocks added to a document keep its recipients: `texcret rotate` such a file, with the same options, instead.
+**Load everything else that has to stay a recipient as well**: these commands alone encrypt for the passphrase
+only.
+
+To recover on a new computer, with nothing but the passphrase:
+
+    texcret decrypt --arg-passwords --no-force-secrets --password - file.txt.enc
+    texcret detexcret --arg-passwords --no-force-secrets --password - --in-file docs.md
+
+In a browser: `index.html`, type it twice, **Load secret from password**, paste the text, decrypt.
 
 ## Decisions
 

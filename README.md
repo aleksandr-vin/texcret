@@ -1,7 +1,7 @@
 # Texcret — from Tex(t Se)cret
 
-Encryption and decryption of texts on a web page, and in a CLI. The page talks to no server and to no OS
-service but the authenticator (only the CLI's bridge page sends something, to your own computer).
+Encryption and decryption of texts on a web page, and in a CLI. The page sends nothing to any server (only the
+CLI's bridge page does, to your own computer), and loads only its own files.
 
 Page loads from server with encrypted payload. Then device can go offline.
 User authenticates **ON THE PAGE** with Yubikey: no remote calls to servers are made.
@@ -288,7 +288,8 @@ Encryption is done with:
 
     texcret encrypt --origin https://aleksandr.vin --password - file.tar.gz
 
-Which will create a *file.tar.gz.enc*.
+Which will create a *file.tar.gz.enc*, for the secrets stored for the origin; the password opens them. To use
+a password itself, see [A passphrase recipient](SECURITY.md#a-passphrase-recipient-and-recovering-with-it).
 
 ### Decrypt files locally
 
