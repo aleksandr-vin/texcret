@@ -100,14 +100,13 @@ const text = (v) => new TextDecoder().decode(b64ToU8(v.plaintext_b64));
 test("a whole Markdown file opens in place, header first, also when it comes last", async () => {
   const { Texcret } = loadTexcret();
   await useCredentials(Texcret, doc.credentials);
-  const out = await Texcret.decryptText(`# Title\n\n${doc.markdown}\nEnd\n`);
-  for (const b of doc.blocks) assert.ok(out.includes(text(b)), out);
-  assert.ok(out.startsWith("# Title\n") && out.endsWith("End\n"));
-  assert.doesNotMatch(out, /VFhDMwAA|\[Texcret/);
+  const [one, two] = doc.blocks.map(text);
+  assert.equal(await Texcret.decryptText(`Top\n\n${doc.markdown}\nEnd\n`),
+    `Top\n\n# Title\n\n${one}\n\nText after block 0.\n\n${two}\n\nText after block 1.\n\nEnd\n`);
   const { Texcret: other } = loadTexcret();
   await useCredentials(other, doc.credentials);
   const raw = [...doc.blocks.map((b) => b.blob_b64), doc.header_b64].join("\n\n");
-  assert.equal((await other.decryptText(raw)).trim(), doc.blocks.map(text).join("\n\n"));
+  assert.equal(await other.decryptText(raw), doc.blocks.map(text).join("\n\n"));
 });
 
 test("one texcret alone gives exactly its text", async () => {
@@ -200,4 +199,25 @@ test("a chosen file fills the box, and a bad one empties it", async () => {
     assert.match(ui.output.textContent, /bad\.txt/);
     assert.deepEqual(await ui.read(), []);
   }
+});
+
+test("a slow answer about older text is not shown", async () => {
+  const [a, b] = await owners();
+  const { Texcret } = loadTexcret({ globals: timers });
+  const ui = box(Texcret);
+  await wait(50);
+  const real = Texcret.parseRecipients.bind(Texcret);
+  let go;
+  const gate = new Promise((r) => { go = r; });
+  Texcret.parseRecipients = async (t) => { if (t === a) await gate; return real(t); };
+  ui.text.value = a;
+  ui.text.oninput();
+  await wait(300); // it is being read
+  ui.text.value = b;
+  ui.text.oninput();
+  go();
+  await wait(100);
+  assert.equal(ui.output.textContent, "");
+  await wait(500);
+  assert.ok(ui.output.textContent.includes((await real(b))[0].id));
 });

@@ -21,6 +21,7 @@ def key(i: int) -> bytes:
 
 K = [key(i) for i in range(3)]
 A, B, C = map(recipients.to_text, K)
+B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 IDS = [v3.key_id(k).hex() for k in K]
 a, b, c = IDS
 # text -> [(key ID, label)], or a part of the error both give ("": any error)
@@ -51,6 +52,8 @@ FILES = {
     "padded": (A + "=\n", "not valid base64url"),
     "one-more": (A + "A\n", "bad checksum"),
     "bad-length": (A + "AA\n", "not valid base64url"),
+    # the last character has 2 unused bits: another spelling of the same key
+    "non-canonical": (A[:-1] + B64[B64.index(A[-1]) ^ 1] + "\n", "not valid base64url"),
     "upper-prefix": (A.upper() + "\n", "not a texcret public key"),
     "not-ascii": (A[:20] + "é" + A[21:] + "\n", "not valid base64url"),
     "two-keys": (f"{A}{B}\n", "bad checksum"),
