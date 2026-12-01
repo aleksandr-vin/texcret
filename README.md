@@ -112,8 +112,7 @@ If you want you can use password as well. Read this first:
 published page, a backup, a leaked file) can guess passwords on their own hardware, at their own
 pace, for as long as they like. Nothing rate-limits them and the ciphertext never changes. Argon2id
 (64 MiB, 3 passes per guess) makes each guess expensive, but a guessable password is still
-guessable. For anything important use a PRF credential instead, or in addition (the planned
-public-key recipients, #6, will be another option).
+guessable. For anything important use a PRF credential or public-key recipients instead, or in addition.
 
 So texcret refuses weak passwords when encrypting (never when decrypting):
 
@@ -171,6 +170,29 @@ Installing is simple with uv:
     uv tool install git+https://github.com/aleksandr-vin/texcret.git@stable
 
 It will need secrets to operate, so let's start with this.
+
+### Encrypt with public keys only
+
+Encrypting needs nothing secret if the readers' public keys are in a file:
+
+1. Each reader opens `enroll.html` on the site, registers or uses a credential, and copies the public
+   key line. With a security key on USB, `texcret public-key --origin https://<host>` prints it too.
+2. Put the lines in a `recipients.txt` (a label after the key and `#` comments are fine) and review
+   changes to it like code: **whoever can add a line to it can read what is encrypted afterwards.**
+3. `texcret texcret --recipients recipients.txt --in-file docs.md` (or `encrypt --recipients`). With only
+   `--recipients`, no stored secrets, password or security key are used, so it suits pre-commit and CI.
+   With `--password` or `--security-key`, their recipients are added to the file's.
+
+Readers open it on the site with their authenticator, or with `--security-key` in the CLI. The key is
+X-Wing (post-quantum ML-KEM-768 combined with X25519), derived from the credential's PRF each time; it
+isn't stored, and the bridge page doesn't send it.
+
+- Adding blocks to a file that already has a header, without a key that opens it, gives the new blocks a
+  header of their own (about 1.6 KB of base64 per recipient). Existing blocks stay as they are.
+- A reader removed from `recipients.txt` can't read what is encrypted afterwards, but still everything
+  before.
+- Anyone with the public keys can encrypt, so a readable texcret doesn't prove who wrote it.
+- Lose a credential and its key is gone: enroll at least two.
 
 ### Load secrets
 
