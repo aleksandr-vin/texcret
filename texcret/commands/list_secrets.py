@@ -33,7 +33,7 @@ def list_secrets(
 
     for i, secret in enumerate(storage_secrets, start=1):
         if isinstance(secret, v3.PrfKey):
-            line = f"credential {secret.cred_hash.hex()} epoch {secret.epoch}"
+            line = f"credential {secret.cred_hash.hex()} epoch {secret.epoch}{' (read-only)' if secret.read_only else ''}"
             print(str(i), "[PRF]", line, secret.key.hex() if show_secrets else "")
             continue
         secretB64 = base64.b64encode(secret).decode(encoding="utf-8")

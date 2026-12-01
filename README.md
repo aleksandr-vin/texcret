@@ -53,7 +53,7 @@ left out unnoticed. Nothing is stored on the authenticator except the credential
 - **NOTE that iOS will share passkeys to your devices via iCloud.**
 
 Keys belong to an *epoch* (`Texcret.epoch`, CLI `--epoch`, default 1), so a later rotation can move to
-new keys. One touch covers two epochs. `texcret texcret` refuses to add blocks to a document whose
+new keys. Each epoch costs a touch. `texcret texcret` refuses to add blocks to a document whose
 header is for another epoch.
 
 Epochs limit what a leaked epoch key opens. They don't protect against a compromised origin: any script
@@ -66,22 +66,29 @@ now do `registerPrfCredential` and `authenticate`.
 
 #### Browsers that get security keys wrong
 
-Orion 1.1.4 on macOS hashes the PRF salt twice for security keys (measured 2026-12-01 with a YubiKey 5
-NFC). The result is stable, so Orion opens what it encrypted itself, but that text doesn't open with the
-same key in other browsers or the CLI, and theirs doesn't open in Orion. A page can't detect this. Chrome
-158 on macOS, and Safari 26.6.1 and Orion on iOS, were correct; Safari on macOS wasn't measured. An older bug of this kind in Safari is [WebKit
-311099](https://bugs.webkit.org/show_bug.cgi?id=311099).
+For security keys, some browsers hash the PRF salt twice and so get a different key than everyone else
+(measured 2026-12-01 with a YubiKey 5 NFC):
 
-So before you encrypt with a security key in a browser, check it once against the CLI's library:
+| Browser | Security keys |
+|---|---|
+| Safari 26.4 and Orion 1.1.4 on macOS 26.4.1 | **wrong** (hashed twice) |
+| Chrome 158 on macOS, Safari 26.6.1 and Orion on iOS 26.6.2, the CLI | correct |
+
+A page can't detect this: the wrong key is stable and looks like any other. So sign-in and the CLI also
+compute the twice-hashed key and use it **for decrypting only**. What an affected browser encrypts opens
+everywhere, also after the browser is fixed. An affected browser can't open what others encrypted for
+the security key; use another browser or recipient. Passkeys aren't affected.
+
+Other bugs are possible ([WebKit 311099](https://bugs.webkit.org/show_bug.cgi?id=311099) was one).
+To be sure before you encrypt with a security key in a browser, check it against the CLI's library:
 
 1. Register a PRF credential on the key, open `prf-check.html` on the same site, and press 1 to 4.
 2. From a checkout of this repo, with the key plugged in over USB:
    `uv run python tools/prf_check.py https://<host>`
 3. Lines 1, 3 and 4 must show the same fingerprints as the "correct" line for the same `cred`, and line
-   2 the same two swapped.
+   2 the same two swapped. A match with "if it hashed twice" is the bug above.
 
-Both use test salts and print short fingerprints, never real keys. To rescue text written by such a
-browser, open it there (or with another recipient) and encrypt it again elsewhere.
+Both use test salts and print short fingerprints, never real keys.
 
 #### Coming from largeBlob
 

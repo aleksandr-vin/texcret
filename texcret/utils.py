@@ -278,8 +278,9 @@ def prep_secrets(
     ]
     try:
         storage_secrets += [
-            v3.PrfKey(base64.b64decode(k["credHashB64"]), k["epoch"], base64.b64decode(k["keyB64"]))
-            for k in storage.get("prf", [])
+            v3.PrfKey(base64.b64decode(k["credHashB64"]), k["epoch"], base64.b64decode(k["keyB64"]), read_only)
+            for name, read_only in (("prf", False), ("prfReadOnly", True))
+            for k in storage.get(name, [])
         ]
     except (ValueError, TypeError, KeyError):
         typer.secho("The stored PRF keys are damaged; load the secrets again.", fg="red")

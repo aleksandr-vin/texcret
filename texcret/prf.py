@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 from . import v3
 
 DEFAULT_EPOCH = 1
-MAX_EPOCHS = 8  # two per touch: a hostile file must not ask for dozens of touches
+MAX_EPOCHS = 8  # one per touch: a hostile file must not ask for dozens of touches
 
 
 class PrfError(ValueError):
@@ -24,6 +24,12 @@ class PrfError(ValueError):
 
 def epoch_salt(epoch: int) -> bytes:
     return hashlib.sha256(b"texcret/epoch/%d" % epoch).digest()
+
+
+def twice_hashed_salt(epoch: int) -> bytes:
+    """What gives a correct client the key of one that applies the WebAuthn PRF prefix and hash twice
+    (Safari 26.4 and Orion on macOS, for security keys; see the README)."""
+    return hashlib.sha256(b"WebAuthn PRF\0" + epoch_salt(epoch)).digest()
 
 
 def cred_hash(credential_id: bytes) -> bytes:
@@ -55,7 +61,7 @@ def writers(
 
     largeBlob secrets are read-only since #5, and PRF keys of other epochs are only for reading.
     """
-    out = [s for s in secrets if isinstance(s, v3.PrfKey) and s.epoch == epoch]
+    out = [s for s in secrets if isinstance(s, v3.PrfKey) and s.epoch == epoch and not s.read_only]
     legacy = sum(not isinstance(s, v3.PrfKey) for s in secrets)
     if legacy:
         warn(
@@ -129,11 +135,11 @@ def _client(device, origin: str, pin: t.Callable[[], str], say: t.Callable[[str]
     )
 
 
-def _evaluate(client, rp_id: str, pair: t.Sequence[int]) -> t.List[v3.PrfKey]:
-    """One touch: the keys of up to two epochs, for every PRF credential of this RP on the key."""
+def _evaluate(client, rp_id: str, epoch: int) -> t.List[v3.PrfKey]:
+    """One touch: an epoch's key and its read-only twice-hashed one, for every PRF credential of this RP."""
     from fido2.webauthn import PublicKeyCredentialRequestOptions
 
-    salts = dict(zip(("first", "second"), map(epoch_salt, pair)))
+    salts = {"first": epoch_salt(epoch), "second": twice_hashed_salt(epoch)}
     # No allow list, even for later touches: with one, CTAP answers for a single credential.
     selection = client.get_assertion(
         PublicKeyCredentialRequestOptions(
@@ -149,9 +155,11 @@ def _evaluate(client, rp_id: str, pair: t.Sequence[int]) -> t.List[v3.PrfKey]:
         # attributes, not mapping access: that one gives base64 text
         out = getattr(resp.client_extension_results, "prf", None)
         results = out and out.results
-        got = [getattr(results, name, None) for name in salts]
-        if all(got):  # credentials without PRF (largeBlob era) give nothing
-            keys += [v3.PrfKey(cred_hash(resp.raw_id), e, bytes(k)) for e, k in zip(pair, got)]
+        if results:  # credentials without PRF (largeBlob era) give nothing
+            keys += [
+                v3.PrfKey(cred_hash(resp.raw_id), epoch, bytes(results.first)),
+                v3.PrfKey(cred_hash(resp.raw_id), epoch, bytes(results.second), read_only=True),
+            ]
     return keys
 
 
@@ -178,8 +186,7 @@ def read_security_key(
         # epochs no file uses with them (junk in a hostile file, say) cost nothing.
         todo = sorted(epochs, key=lambda e: (epochs[e] is not None, e))
         while todo:
-            pair, todo = todo[:2], todo[2:]
-            keys += _evaluate(client, rp_id, pair)
+            keys += _evaluate(client, rp_id, todo.pop(0))
             mine = {k.cred_hash for k in keys}
             if not mine:
                 raise PrfError("no PRF credential for this origin on the key; register one on the bridge page")

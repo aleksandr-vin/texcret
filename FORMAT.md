@@ -89,7 +89,9 @@ wrapKey = HKDF(ikm = KEK_N, salt, info = "texcret/v3/prf-wrap", 32)
 
 `PRF` is the WebAuthn `prf` extension with user verification (CTAP2 `hmac-secret` over
 `SHA-256("WebAuthn PRF" | 0x00 | input)`), so a browser and a CTAP client get the same key from the
-same credential and RP ID. `epoch` tells the reader which `N` to evaluate. `credHash` is the first 8
+same credential and RP ID. Some browsers apply the prefix and hash twice for security keys, so readers
+also try `PRF(credential, SHA-256("WebAuthn PRF" | 0x00 | SHA-256("texcret/epoch/" | N)))`, the key those
+browsers got; writers never use it. `epoch` tells the reader which `N` to evaluate. `credHash` is the first 8
 bytes of SHA-256(credential ID): a hint for tools, not used to decide what opens. Readers evaluate at
 most 8 epochs at once, and may skip epochs whose recipients all name other credentials; writers use one, the current epoch (default 1).
 

@@ -90,6 +90,7 @@ class PrfKey:
     cred_hash: bytes  # first 8 bytes of SHA-256(credential ID), a hint only
     epoch: int
     key: bytes = field(repr=False)
+    read_only: bool = False  # the twice-hashed key of FORMAT.md: opens what some browsers wrote, never writes
 
     def __post_init__(self) -> None:
         if len(self.cred_hash) != CRED_HASH_LEN or len(self.key) != KEY_LEN or not 0 <= self.epoch < 2**32:
@@ -281,6 +282,8 @@ def wrap_recipients(
         work, limit = kdf.iterations, MAX_PBKDF2_WORK
     if work * len(passwords) > limit:
         raise ValueError(f"too many passwords ({len(passwords)}): at most {limit // work} with these KDF parameters")
+    if any(isinstance(c, PrfKey) and c.read_only for _, c in creds):
+        raise ValueError("a read-only PRF key can't be a recipient")
     out = [struct.pack(">H", len(creds))]
     for i, (rtype, cred) in enumerate(creds):
         salt, wrap_iv = rand(SALT_LEN), rand(IV_LEN)

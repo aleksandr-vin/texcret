@@ -103,8 +103,8 @@ try {
     navigator.credentials.get = (o) => { touches++; return get(o); };
     await Texcret.decretex(nodes);
     return { touches, before, texts: nodes.map((n) => n.nodeValue), left: Texcret._prfKeys.length, logs: __logs };`);
-  assert.deepEqual(dec, { touches: 1, before: 0, texts: ["from chrome", "epoch 7"], left: 0, logs: dec.logs }, dec.logs.join("\n"));
-  console.log("ok  after a reload one touch opens both epochs, and the keys are gone afterwards");
+  assert.deepEqual(dec, { touches: 2, before: 0, texts: ["from chrome", "epoch 7"], left: 0, logs: dec.logs }, dec.logs.join("\n"));
+  console.log("ok  after a reload a touch per epoch opens both, and the keys are gone afterwards");
 
   await open("/bridge.html?token=t&lh=" + encodeURIComponent("https://evil.example") + "&epochs=7");
   assert.match(await run(`
@@ -139,7 +139,8 @@ try {
     const r = await Texcret.decrypt(new Uint8Array(Texcret.ubuf(${JSON.stringify(posted.storage)})));
     return Texcret.dec.decode(r.buffer);`));
   assert.deepEqual(storage.prf.map((k) => k.epoch).sort(), [7, 9]);
-  assert.ok(storage.prf.every((k) => Buffer.from(k.keyB64, "base64").length === 32));
+  assert.deepEqual(storage.prfReadOnly.map((k) => k.epoch).sort(), [7, 9]);
+  assert.ok([...storage.prf, ...storage.prfReadOnly].every((k) => Buffer.from(k.keyB64, "base64").length === 32));
   console.log("ok  bridge sends epoch keys, sealed, and only with a password");
   if (process.argv[2]) (await import("node:fs")).writeFileSync(process.argv[2], JSON.stringify({ ...sent, storage: posted.storage, one: enc.one, seven: enc.seven }));
 

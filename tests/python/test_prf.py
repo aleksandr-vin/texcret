@@ -160,10 +160,12 @@ def test_storage_prf_keys_are_loaded(monkeypatch, with_prf):
     if with_prf:  # absent in storage sent by older pages
         st["prf"] = [{"credHashB64": base64.b64encode(k.cred_hash).decode(), "epoch": 2,
                       "keyB64": base64.b64encode(k.key).decode()}]
+        st["prfReadOnly"] = st["prf"]
     blob = v3.seal(json.dumps(st).encode(), "secretsB64", [], ["storage password"])
     monkeypatch.setattr(utils, "list_state_secrets", lambda o: base64.b64encode(blob).decode())
     got = utils.prep_secrets("https://x", ["storage password"], False, True, False, False)
-    assert got == ([k] if with_prf else [], [])
+    ro = v3.PrfKey(k.cred_hash, 2, k.key, read_only=True)
+    assert got == ([k, ro] if with_prf else [], [])
 
 
 def test_v2_opens_with_prf_keys_loaded(v2):
@@ -309,13 +311,31 @@ def kek(secret, epoch):
     return hmac.digest(secret, sha256(b"WebAuthn PRF\0" + prf.epoch_salt(epoch)), "sha256")
 
 
-def test_every_credential_gets_every_epoch_one_pin_two_epochs_per_touch(monkeypatch):
+def test_every_credential_gets_every_epoch_one_pin_one_epoch_per_touch(monkeypatch):
     dev = SoftKey({CRED_A: b"A" * 32, CRED_OLD: None, CRED_B: b"B" * 32})
     keys, _ = read(monkeypatch, dev, [3, 1, 2])
-    assert {(k.cred_hash, k.epoch): k.key for k in keys} == {
-        (prf.cred_hash(c), e): kek(s, e) for c, s in ((CRED_A, b"A" * 32), (CRED_B, b"B" * 32)) for e in (1, 2, 3)
-    }
-    assert dev.touches == 2
+    want = {}
+    for c, s in ((CRED_A, b"A" * 32), (CRED_B, b"B" * 32)):
+        for e in (1, 2, 3):
+            want[prf.cred_hash(c), e, False] = kek(s, e)
+            want[prf.cred_hash(c), e, True] = kek_twice(s, e)
+    assert {(k.cred_hash, k.epoch, k.read_only): k.key for k in keys} == want
+    assert dev.touches == 3
+
+
+def kek_twice(secret, epoch):
+    """The key a double-hashing browser gets (measured: Safari 26.4 and Orion 1.1.4 on macOS)."""
+    h = sha256(b"WebAuthn PRF\0" + sha256(b"WebAuthn PRF\0" + prf.epoch_salt(epoch)))
+    return hmac.digest(secret, h, "sha256")
+
+
+def test_security_key_opens_what_a_double_hashing_browser_wrote_but_never_writes_like_it(monkeypatch):
+    blob = v3.seal(b"from Safari", "---", [v3.PrfKey(prf.cred_hash(CRED_A), 1, kek_twice(b"A" * 32, 1))], [])
+    keys, _ = read(monkeypatch, SoftKey({CRED_A: b"A" * 32}), [1])
+    assert utils.open_blob(blob, keys)[1] == b"from Safari"
+    assert [k.key for k in prf.writers(keys, 1)] == [kek(b"A" * 32, 1)]
+    with pytest.raises(ValueError, match="read-only"):
+        v3.seal(b"x", "---", keys, [])
 
 
 def test_pin_is_asked_once(monkeypatch):
@@ -324,7 +344,7 @@ def test_pin_is_asked_once(monkeypatch):
     monkeypatch.setattr(prf, "_devices", lambda: [dev])
     monkeypatch.setattr(prf, "getpass", lambda *a: asked.append(1) or "1234")
     prf.read_security_key("https://example.org", dict.fromkeys(range(5)), say=lambda m: None)
-    assert dev.touches == 3 and len(asked) == 1
+    assert dev.touches == 5 and len(asked) == 1
 
 
 def test_junk_epochs_of_other_credentials_cost_at_most_one_touch(monkeypatch):
@@ -338,7 +358,7 @@ def test_junk_epochs_of_other_credentials_cost_at_most_one_touch(monkeypatch):
 def test_too_many_real_epochs_are_capped_with_a_warning(monkeypatch):
     dev = SoftKey({CRED_A: b"A" * 32})
     keys, said = read(monkeypatch, dev, {e: {prf.cred_hash(CRED_A)} for e in range(20)})
-    assert len(keys) == prf.MAX_EPOCHS and dev.touches == 4
+    assert len(keys) == 2 * prf.MAX_EPOCHS and dev.touches == prf.MAX_EPOCHS
     assert any("12 epoch(s) skipped" in m for m in said)
 
 

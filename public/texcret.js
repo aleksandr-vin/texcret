@@ -34,8 +34,9 @@ window.Texcret = {
 
   _secretsB64: [], // legacy largeBlob secrets, loaded on authenticate; decrypt only
   _prfKeys: [], // epoch keys, loaded on authenticate: { credHash, epoch, key (HKDF CryptoKey), raw? }
+  _prfAltKeys: [], // the same epochs' twice-hashed keys (see twiceHashed): only for decrypting
   epoch: 1, // the epoch encrypt() uses
-  MAX_EPOCHS: 8, // at most this many epochs per page (two per touch)
+  MAX_EPOCHS: 8, // at most this many epochs per page (one per touch)
   _dropped: new Set(), // credential hashes whose keys were removed when the page was hidden
   _prfIds: new Map(), // credential hash -> raw id, of PRF credentials seen on this page
   _dialogs: 0, // our own WebAuthn dialogs that are open
@@ -245,20 +246,22 @@ window.Texcret = {
   dropPrfKeys() {
     if (!this._busy) this._docs = new Map();
     if (this._prfKeys.length === 0) return;
-    for (const k of this._prfKeys) {
-      this._dropped.add(this.hex(k.credHash));
-      if (k.raw) k.raw.fill(0);
-    }
-    this._prfKeys = [];
+    for (const k of this._prfKeys) this._dropped.add(this.hex(k.credHash));
+    this._forgetPrfKeys();
     this.log("🔐 PRF keys removed (the page was hidden). Authenticate again to go on.");
+  },
+
+  _forgetPrfKeys() {
+    for (const k of [...this._prfKeys, ...this._prfAltKeys]) if (k.raw) k.raw.fill(0);
+    this._prfKeys = [];
+    this._prfAltKeys = [];
   },
 
   cleanSecrets() {
     this._dropped.clear();
-    for (const k of this._prfKeys) if (k.raw) k.raw.fill(0);
     if (this._loaded() > 0 || this._docs.size > 0) {
       this._secretsB64 = [];
-      this._prfKeys = [];
+      this._forgetPrfKeys();
       this._passwords = [];
       this._docs = new Map();
       this.log("🔐 Secrets removed.");
@@ -275,14 +278,24 @@ window.Texcret = {
     return new Uint8Array(await crypto.subtle.digest("SHA-256", this.enc.encode(`texcret/epoch/${epoch}`)));
   },
 
-  async _addPrfKey(credHash, epoch, raw, keepRaw = false) {
+  // For security keys, Safari 26.4 and Orion on macOS apply the WebAuthn PRF prefix and hash twice. Asking
+  // a correct browser for this salt gives the key they got, so what they encrypted opens everywhere.
+  async twiceHashed(salt) {
+    return new Uint8Array(await crypto.subtle.digest("SHA-256", this.concat(this.enc.encode("WebAuthn PRF\0"), salt)));
+  },
+
+  async _addPrfKey(credHash, epoch, raw, keepRaw = false, alt = null) {
     this._checkEpoch(epoch);
     const id = this.hex(credHash);
     const key = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey"]);
+    const altKey = alt && await crypto.subtle.importKey("raw", alt, "HKDF", false, ["deriveKey"]);
     if (epoch === this.epoch) this._dropped.delete(id);
-    this._prfKeys = this._prfKeys.filter((k) => this.hex(k.credHash) !== id || k.epoch !== epoch);
-    this._prfKeys.push({ credHash, epoch, key, ...(keepRaw ? { raw: raw.slice() } : {}) });
+    const others = (k) => this.hex(k.credHash) !== id || k.epoch !== epoch;
+    const entry = (k, r) => ({ credHash, epoch, key: k, ...(keepRaw ? { raw: r.slice() } : {}) });
+    this._prfKeys = [...this._prfKeys.filter(others), entry(key, raw)];
+    this._prfAltKeys = [...this._prfAltKeys.filter(others), ...(alt ? [entry(altKey, alt)] : [])];
     raw.fill(0);
+    if (alt) alt.fill(0);
   },
 
   // Epochs of the PRF recipients in a list of texcrets (base64 or bytes), as epoch -> hashes of the
@@ -350,7 +363,7 @@ window.Texcret = {
   },
 
   /* ---- Authentication: PRF keys for the current epoch and the given ones, and a legacy largeBlob
-   * secret if the chosen credential has one. One touch, plus one per two more epochs.
+   * secret if the chosen credential has one. One touch per epoch.
    * `epochs`: numbers, or a Map from epochsIn(): after the first touch the credential is known, and
    * epochs the page doesn't use with it are not asked for. `exact`: only `epochs`. */
   async authenticate(onLoaded, { epochs = [], exact = false, keepRaw = false, legacy = true, allowCredentials } = {}) {
@@ -360,10 +373,9 @@ window.Texcret = {
     let blob = null, failed = false, credHash;
     try {
       while (todo.length) {
-        const pair = todo.slice(0, 2);
-        todo = todo.slice(2);
-        const salts = { first: await this.epochSalt(pair[0]) };
-        if (pair.length > 1) salts.second = await this.epochSalt(pair[1]);
+        const [epoch] = todo.splice(0, 1);
+        const salt = await this.epochSalt(epoch);
+        const salts = { first: salt, second: await this.twiceHashed(salt) };
         const publicKey = {
           challenge: this.randBytes(32),
           userVerification: "required",
@@ -385,8 +397,7 @@ window.Texcret = {
         credHash = new Uint8Array(await crypto.subtle.digest("SHA-256", assertion.rawId)).slice(0, 8);
         const id = this.hex(credHash);
         this._prfIds.set(id, assertion.rawId);
-        got.push([credHash, pair[0], results.first]);
-        if (pair.length > 1 && results.second) got.push([credHash, pair[1], results.second]);
+        got.push([credHash, epoch, results.first, results.second]);
         allowCredentials = [{ type: "public-key", id: assertion.rawId }]; // the same one for the other epochs
         todo = todo.filter((e) => !users.get(e) || users.get(e).has(id));
         const room = this.MAX_EPOCHS - got.length;
@@ -401,9 +412,10 @@ window.Texcret = {
     }
     const hidden = () => typeof document !== "undefined" && document.hidden;
     let inFront = !hidden();
-    for (const [hash, epoch, raw] of got) {
-      if (inFront) await this._addPrfKey(hash, epoch, new Uint8Array(raw), keepRaw);
-      else new Uint8Array(raw).fill(0);
+    for (const [hash, epoch, raw, alt] of got) {
+      const [k, a] = [raw, alt].map((b) => b && new Uint8Array(b));
+      if (inFront) await this._addPrfKey(hash, epoch, k, keepRaw, a);
+      else for (const b of [k, a]) if (b) b.fill(0);
     }
     if (got.length && hidden()) { // also when it was hidden while the keys were being added
       inFront = false;
@@ -725,7 +737,7 @@ window.Texcret = {
     const V = this.V3;
     return [
       ...[...new Set(this._secretsB64)].map((s) => [V.R_SECRET, s]),
-      ...this._prfKeys.map((k) => [V.R_PRF, k]),
+      ...[...this._prfKeys, ...this._prfAltKeys].map((k) => [V.R_PRF, k]),
       ...[...new Set(this._passwords)].map((p) => [V.R_PASSWORD, p]),
     ];
   },
@@ -749,7 +761,7 @@ window.Texcret = {
     if ([...ids(this._prfKeys)].some((id) => !have.has(id))) {
       this.log(`⚠️ A loaded credential has no key for epoch ${this.epoch} and will NOT open what is encrypted here.`);
     }
-    return all.filter(([type, c]) => type === V.R_PASSWORD || (type === V.R_PRF && c.epoch === this.epoch));
+    return all.filter(([type, c]) => type === V.R_PASSWORD || (type === V.R_PRF && c.epoch === this.epoch && this._prfKeys.includes(c)));
   },
 
   _wrapKey(type, cred, salt) {
@@ -832,7 +844,7 @@ window.Texcret = {
     }
     if (sameCredential) {
       this.log("⚠️ It is encrypted for the credential you used, but the PRF key this browser got for it doesn't open it: "
-        + "either this browser or the one that encrypted it computes a wrong key for security keys (see the README), "
+        + "either this browser computes a wrong key for security keys (see the README), or it was encrypted with one, "
         + "or the texcret was modified. Try another browser, or another recipient.");
     }
     if (failed) throw new Error(`A recipient could not be tried: ${failed.message}`);
