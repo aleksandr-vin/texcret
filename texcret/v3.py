@@ -498,6 +498,8 @@ class Doc:
         return cls(doc_id, key, recips)
 
     def header(self, block_ids: t.Sequence[bytes]) -> bytes:
+        if len(block_ids) > 0xFFFF:
+            raise ValueError("more than 65535 blocks in a document")
         signed = (
             prefix(KIND_DOC_HEADER)
             + self.doc_id

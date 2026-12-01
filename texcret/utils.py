@@ -227,6 +227,39 @@ def open_storage(origin, pwds):
     return storage
 
 
+def ask_passwords(
+    origin: str,
+    password: list[str] | None,
+    allow_external_password_cache: bool,
+    reset_external_cache: bool,
+    kind: str = "",
+) -> t.List[str]:
+    """The passwords given on the command line, asking for every '-'."""
+    pwds: t.List[str] = []
+    for i, p in enumerate(password or [], start=1):
+        if p == "-":
+            try:
+                cache_key_info = f"texcrets-{origin}-{kind}{i}"
+                if reset_external_cache:
+                    clear_pinentry_external_cache(cache_key_info)
+                pwd = call_pinentry_getpin(
+                    f"Enter {kind}password:",
+                    desc=f"{kind}password #{i}".capitalize(),
+                    title="Texcret",
+                    allow_external_password_cache=allow_external_password_cache,
+                    cache_key_info=cache_key_info,
+                )
+            except FileNotFoundError:
+                pwd = getpass(f"Enter {kind}password #{i}: ")
+            except PinentryError as err:
+                typer.secho(str(err), fg="red")
+                raise typer.Abort(11) from err
+            pwds.append(pwd)
+        else:
+            pwds.append(p)
+    return pwds
+
+
 def prep_secrets(
     origin: str,
     password: list[str] | None,
@@ -238,28 +271,7 @@ def prep_secrets(
     epochs: prf.Epochs = {prf.DEFAULT_EPOCH: None},
     kem: bool = False,
 ):
-    pwds: t.List[str] = []
-    for i, p in enumerate(password or [], start=1):
-        if p == "-":
-            try:
-                cache_key_info = f"texcrets-{origin}-{i}"
-                if reset_external_cache:
-                    clear_pinentry_external_cache(cache_key_info)
-                pwd = call_pinentry_getpin(
-                    "Enter password:",
-                    desc=f"Password #{i}",
-                    title="Texcret",
-                    allow_external_password_cache=allow_external_password_cache,
-                    cache_key_info=cache_key_info,
-                )
-            except FileNotFoundError:
-                pwd = getpass(f"Enter password #{i}: ")
-            except PinentryError as err:
-                typer.secho(str(err), fg="red")
-                raise typer.Abort(11) from err
-            pwds.append(pwd)
-        else:
-            pwds.append(p)
+    pwds = ask_passwords(origin, password, allow_external_password_cache, reset_external_cache)
 
     storage = open_storage(origin, pwds)
     if storage == {} and allow_external_password_cache:

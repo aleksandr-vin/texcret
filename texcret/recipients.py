@@ -2,12 +2,14 @@
 
 import base64
 import hashlib
+import re
 import sys
 import typing as t
 import unicodedata
 from pathlib import Path
 
 from . import v3, xwing
+from .display import shown
 
 PREFIX = "texcret1pq"
 CHECK_LEN = 4
@@ -44,23 +46,29 @@ def load(path: Path) -> t.List[v3.PublicKey]:
     try:
         content = path.read_bytes().decode("utf-8-sig")
     except (OSError, UnicodeDecodeError) as e:
-        raise ValueError(f"{path}: can't be read ({type(e).__name__})") from None
+        raise ValueError(f"{shown(path)}: can't be read ({type(e).__name__})") from None
     keys: t.Dict[v3.PublicKey, None] = {}
     for n, line in enumerate(content.split("\n"), start=1):
         line = line.removesuffix("\r")
         if any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") and c != "\t" for c in line):
-            raise ValueError(f"{path}:{n}: control or invisible character")
+            raise ValueError(f"{shown(path)}:{n}: control or invisible character")
         text, _, comment = line.partition("#")
         fields = text.split(None, 1)
         if not fields:
             continue
         label = (fields[1] if len(fields) > 1 else comment).strip()
         try:
-            keys.setdefault(parse(fields[0], label))
+            key = parse(fields[0], label)
+            # `texcret public-key` and enroll.html end the line with the key ID: a key swapped under
+            # its old ID must not pass a quick review
+            for note in re.findall("(?<![0-9A-Za-z])[0-9a-fA-F]{16}(?![0-9A-Za-z])", f"{label} {comment}"):
+                if note.lower() != key.id.hex():
+                    raise ValueError(f"the key ID is {key.id.hex()}, not {note}")
         except ValueError as e:
-            raise ValueError(f"{path}:{n}: {e}") from None
+            raise ValueError(f"{shown(path)}:{n}: {e}") from None
+        keys.setdefault(key)
     if not keys:
-        raise ValueError(f"{path}: no recipients")
+        raise ValueError(f"{shown(path)}: no recipients")
     return list(keys)
 
 
@@ -94,7 +102,7 @@ def prepare(
     actual = fingerprint(keys)
     echo(f"Recipients fingerprint: {actual}")
     if expected is not None and expected.strip().lower() != actual:
-        raise ValueError(f"{path}: the recipients fingerprint is not the expected {expected.strip()}; not encrypting")
+        raise ValueError(f"{shown(path)}: the recipients fingerprint is not the expected {expected.strip()}; not encrypting")
     return keys
 
 

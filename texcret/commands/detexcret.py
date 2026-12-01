@@ -6,8 +6,8 @@ import typer
 from rich import print
 from rich.progress import track
 
-from texcret import blocks, prf, v3
-from texcret.utils import prep_secrets, has_blocks, open_blob
+from texcret import blocks, prf
+from texcret.utils import prep_secrets, has_blocks
 from texcret.constants import TEXCRETED_BLOCK_RE
 
 
@@ -30,53 +30,18 @@ def process_texcreted_blocks(
     text = in_path.read_text(encoding="utf-8")
     found = blocks.scan(text)
 
-    # Unlock document headers first: their blocks need the document key.
-    # Same rule as the browser: identical copies of a header are fine, two different
-    # headers for one document make all of its blocks fail.
-    docs: t.Dict[bytes, t.Optional[v3.Doc]] = {}
-    header_bytes: t.Dict[bytes, bytes] = {}
-    for f in (f for f in found if f.is_header):
-        doc_id = f.obj.doc_id
-        if doc_id in header_bytes:
-            if header_bytes[doc_id] != f.blob:
-                typer.secho("Conflicting document headers; their blocks are left as is.", fg="red")
-                docs[doc_id] = None
-            continue
-        header_bytes[doc_id] = f.blob
-        try:
-            docs[doc_id] = v3.unlock_doc(f.obj, storage_secrets, used_passwords)
-        except ValueError as e:
-            typer.secho(f"Document header rejected: {e}; its blocks are left as is.", fg="red")
-            docs[doc_id] = None
-            continue
-        if docs[doc_id] is None:
-            typer.secho("No loaded secret opens a document header; its blocks are left as is.", fg="red")
+    docs = blocks.unlock_headers(found, storage_secrets, used_passwords, lambda m: typer.secho(m, fg="red"))
 
     counter = itertools.count(1)
     out: t.Dict[int, str] = {}  # index in found -> replacement
     still_encrypted: t.Set[bytes] = set()  # doc ids with a block left as is
-    present: t.Set[bytes] = set()  # block ids seen
 
     for i, f in enumerate(found):
         if f.is_header:
             continue
         n = next(counter)
         try:
-            if f.obj is None:
-                raise ValueError(f.error or "unreadable")
-            if f.is_doc_block:
-                present.add(f.obj.block_id)
-                doc = docs.get(f.obj.doc_id)
-                if doc is None:
-                    if f.obj.doc_id not in docs:
-                        raise ValueError("its document header is missing")
-                    raise ValueError("its document header could not be opened")
-                pt = doc.open_block(f.obj)
-            else:
-                res = open_blob(f.blob, storage_secrets, used_passwords)
-                if res is None:
-                    raise ValueError("no matching secret")
-                pt = res[1]
+            pt = blocks.open_block(f, docs, storage_secrets, used_passwords)
             out[i] = "{% texcret %}" + pt.decode(encoding="utf-8") + "{% endtexcret %}"
             print(f"[green]✓[/green] Detexcreted block #{n} ({len(pt)} bytes)")
         except ValueError as e:  # includes UnicodeDecodeError and v3.FormatError
@@ -86,18 +51,12 @@ def process_texcreted_blocks(
 
     # A block that didn't even parse might belong to any document: keep every header.
     unreadable = any(f.obj is None for f in found)
-    warned: t.Set[bytes] = set()
+    for n in blocks.missing_blocks(found, docs).values():
+        typer.secho(f"Warning: {n} block(s) listed in the document header are missing from {in_path}", fg="yellow")
     for i, f in enumerate(found):
         if not f.is_header:
             continue
         doc = docs.get(f.obj.doc_id)
-        missing = [b for b in f.obj.block_ids if b not in present]
-        if doc is not None and missing and f.obj.doc_id not in warned:
-            warned.add(f.obj.doc_id)
-            typer.secho(
-                f"Warning: {len(missing)} block(s) listed in the document header are missing from {in_path}",
-                fg="yellow",
-            )
         if doc is not None and f.obj.doc_id not in still_encrypted and not unreadable:
             out[i] = ""  # nothing left that needs it
 

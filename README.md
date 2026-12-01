@@ -52,7 +52,7 @@ left out unnoticed. Nothing is stored on the authenticator except the credential
 - **Some browsers compute a wrong key for security keys**, see below. Passkeys aren't affected.
 - **NOTE that iOS will share passkeys to your devices via iCloud.**
 
-Keys belong to an *epoch* (`Texcret.epoch`, CLI `--epoch`, default 1), so a later rotation can move to
+Keys belong to an *epoch* (`Texcret.epoch`, CLI `--epoch` or `texcret.toml`, default 1), so a later rotation can move to
 new keys. Each epoch costs a touch. `texcret texcret` refuses to add blocks to a document whose
 header is for another epoch.
 
@@ -99,8 +99,8 @@ encrypted for it, and both the pages and the CLI say so when a largeBlob secret 
 1. Register a PRF credential for each authenticator (**Register key**). Old credentials usually can't
    do PRF, so this makes a new one next to it.
 2. Encrypt with the new credential from then on.
-3. To move old content, `texcret detexcret` it with the largeBlob secret loaded and `texcret texcret` it
-   again. Keep the old credential until that is done.
+3. To move old content, [`texcret rotate`](#rotate-keys-and-remove-readers) it with the largeBlob secret
+   loaded. Keep the old credential until that is done.
 
 On a page that mixes both, one sign-in opens what the chosen credential can open.
 
@@ -177,7 +177,8 @@ Encrypting needs nothing secret if the readers' public keys are in a file:
 
 1. Each reader opens `enroll.html` on the site, registers or uses a credential, and copies the public
    key line. With a security key on USB, `texcret public-key --origin https://<host>` prints it too.
-2. Put the lines in a `recipients.txt` (a label after the key and `#` comments are fine) and review
+2. Put the lines in a `recipients.txt` (a label after the key and `#` comments are fine;
+   a key ID there must be the key's own) and review
    changes to it like code: **whoever can add a line to it can read what is encrypted afterwards.**
 3. `texcret texcret --recipients recipients.txt --in-file docs.md` (or `encrypt --recipients`). With only
    `--recipients`, no stored secrets, password or security key are used, so it suits pre-commit and CI.
@@ -197,7 +198,7 @@ isn't stored, and the bridge page doesn't send it.
   and run). Existing blocks stay as they are. An existing header is never reused on the strength of an
   X-Wing key: whoever has the public keys could have planted it, to read what is added.
 - A reader removed from `recipients.txt` can't read what is encrypted afterwards, but still everything
-  before.
+  before, until you [rotate](#rotate-keys-and-remove-readers).
 - Anyone with the public keys can encrypt, so a readable texcret doesn't prove who wrote it.
 - Lose a credential and its key is gone: enroll at least two. The key has no epochs: if it ever leaks,
   everything encrypted for it, before and after, is readable.
@@ -313,6 +314,89 @@ Can be *detexcreted* with reverse call:
     texcret detexcret --origin https://aleksandr.vin --password - --in-file docs.md
 
 That should render the original file.
+
+### Keep the epoch and recipients in `texcret.toml`
+
+```toml
+epoch = 2
+recipients = "recipients.txt"   # relative to this file
+```
+
+`texcret`, `encrypt`, `rotate` and `load-secrets` (epoch only) read it from the current directory, or
+from a directory above within the same git repository, and print its path. The directory you run in
+counts, not where the files are, so use `--no-config` in a checkout you don't trust. One that belongs to
+another user (it, its recipients file, or the `.git` above you; also under `sudo`, and in CI containers that
+run as another user) is refused unless named with `--config`. `--epoch` and `--recipients`
+win over it, `--config FILE` picks another, `--no-config` ignores it. Anything unknown in it is an error.
+Like `recipients.txt`, **it decides who can read**: review changes to it.
+
+Pages don't read it: set `Texcret.epoch` to the same number where a page encrypts.
+
+### Rotate keys and remove readers
+
+`texcret rotate` decrypts texcreted blocks (or files from `encrypt`) with what you have loaded and
+encrypts them again under new keys, for the current recipients and epoch. Plaintext stays in memory.
+
+    texcret rotate --dry-run docs/*.md                     # who can read what; opens nothing
+    texcret rotate --security-key --origin https://aleksandr.vin --in-file docs/*.md
+
+To remove a reader:
+
+| Reader's recipient | Do this, then rotate |
+|---|---|
+| public key | delete the line from `recipients.txt` |
+| PRF credential | `--exclude-credential <hash>` (from `--dry-run`) if it is loaded, else just leave it out; bump `epoch` if one of its keys may have leaked; `load-secrets` again without it |
+| password | `--old-password -` for the old one (it decrypts, and is never a recipient), with the new one loaded; `load-secrets` again without it |
+
+- **With a recipients file, only its keys get in.** Loaded PRF keys and passwords then only decrypt, so
+  a recipient you are removing doesn't come back; `--with-loaded` adds them.
+- Without one, the recipients are the loaded PRF keys of the current epoch and the passwords. **Load every
+  credential that should stay** (a second security key too). Only one key can be plugged in at a time, so
+  for several, use public keys. Rotate lists each recipient that is gone ("No longer readable by").
+- With `--password` or `--security-key`, `texcret` and `encrypt` (and the `texcret` pre-commit hook) add what
+  is loaded even with a recipients file. So a reader left in the stored secrets would come back in new blocks.
+- `--old-password` and `--exclude-credential` stop everything if they match nothing (a typo); `--dry-run` doesn't check them. Old passwords are
+  always asked for, never taken from the pinentry cache.
+- A file is rotated completely or not at all. It stays as it is, and the exit code is 13, if something in
+  it doesn't open, was modified, or is missing from its document header (`--accept-missing` if you deleted
+  blocks on purpose), or if what you loaded couldn't open the result with the same content (`--allow-lockout` skips
+  that check). Also if it finds texcreted data outside of complete blocks, such as built HTML, which rotate
+  can't handle (rebuild the site instead). That check is a heuristic.
+- v3 self-contained blocks stay so; all others, v2 and separate batches included, end up under one document
+  header. `--per-block` and `--per-document` choose one layout. So blocks of one file that had different
+  readers all get the same ones; "Newly readable by" lists who gains something. Text outside blocks doesn't change.
+- Rotate trusts what it can open. Anyone can encrypt for your public keys, and a whole old document (header
+  and blocks) put back from history opens too. Review the file's history first.
+- Recipients in the lists are read from the file and not proof: keys and credentials are shown by ID,
+  passwords and largeBlob secrets only counted.
+- Rotate doesn't touch a security key, so a credential itself isn't changed. X-Wing keys have no epoch:
+  if one leaks, enroll a new credential and remove the old line.
+
+### What rotation can't do
+
+**Ciphertext that someone already copied can't be revoked.** A removed reader, or whoever gets their key,
+can open every old copy forever: git history, a clone, a web archive, a search cache, a backup. Rotation
+protects only copies made after it. If the content itself was the secret (a password, a token), change
+that instead.
+
+- An epoch key opens the content of that epoch, so one leaked key (or a session that was compromised, if
+  it asked for no other epoch) doesn't open other epochs. A script running on the origin can ask for any
+  epoch while you sign in, see above.
+- An offline reader needs no server, so there is nothing to switch off. Real revocation needs a server that
+  releases keys, which texcret doesn't have.
+
+So keep old ciphertext from spreading:
+
+- Keep the source repository private, with its history, and publish only the built site, for example
+  from CI as a [GitHub Pages artifact](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages)
+  instead of a `gh-pages` branch, which keeps every old version. (Pages from a private repository depend on your
+  GitHub plan. Check mirrors, forks and CI artifacts and logs too.)
+- Put `<meta name="robots" content="noarchive">` on pages with texcrets. It is a request, and a weak one:
+  Google dropped it in 2024 with its cached pages, Bing uses it to keep content out of its AI answers, and the
+  Internet Archive doesn't say that it follows it. `noindex` keeps the page out of search results altogether.
+- Ask the Internet Archive to exclude the site by mail to info@archive.org, with the URLs and period.
+  It stopped relying on `robots.txt` [in 2017](https://blog.archive.org/2017/04/17/robots-txt-meant-for-search-engines-dont-work-well-for-web-archives/).
+  Others (archive.today, Common Crawl, scrapers) have their own rules or none.
 
 ## Development
 
