@@ -219,8 +219,9 @@
 
     async function doAuthenticate() {
       const matches = await Texcret.findAllTexcrets();
-      const epochs = Texcret.epochsIn([$("#ct").value, ...matches.map((m) => m.text)]);
-      await Texcret.authenticate(showLoaded, { epochs });
+      const texts = [$("#ct").value, ...matches.map((m) => m.text)];
+      const epochs = Texcret.epochsIn(texts), kem = Texcret.needsKem(texts);
+      await Texcret.authenticate(showLoaded, { epochs, kem });
     }
 
     async function doLoadPassword() {

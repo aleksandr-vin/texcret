@@ -41,7 +41,7 @@ you plan to use them.
 
 Texcret uses the WebAuthn **PRF** extension: the authenticator computes a key for your origin after a
 touch and user verification (PIN or biometrics), and the page keeps it in memory, non-extractable (the
-bridge page keeps the raw key, to send it), and drops it when the page is hidden. After that,
+bridge page keeps the raw key, to send it, and X-Wing keys are raw bytes), and drops it when the page is hidden. After that,
 encrypting is refused until you authenticate again or press **Forget everything**, so no credential is
 left out unnoticed. Nothing is stored on the authenticator except the credential itself.
 
@@ -112,8 +112,7 @@ If you want you can use password as well. Read this first:
 published page, a backup, a leaked file) can guess passwords on their own hardware, at their own
 pace, for as long as they like. Nothing rate-limits them and the ciphertext never changes. Argon2id
 (64 MiB, 3 passes per guess) makes each guess expensive, but a guessable password is still
-guessable. For anything important use a PRF credential instead, or in addition (the planned
-public-key recipients, #6, will be another option).
+guessable. For anything important use a PRF credential or public-key recipients instead, or in addition.
 
 So texcret refuses weak passwords when encrypting (never when decrypting):
 
@@ -171,6 +170,37 @@ Installing is simple with uv:
     uv tool install git+https://github.com/aleksandr-vin/texcret.git@stable
 
 It will need secrets to operate, so let's start with this.
+
+### Encrypt with public keys only
+
+Encrypting needs nothing secret if the readers' public keys are in a file:
+
+1. Each reader opens `enroll.html` on the site, registers or uses a credential, and copies the public
+   key line. With a security key on USB, `texcret public-key --origin https://<host>` prints it too.
+2. Put the lines in a `recipients.txt` (a label after the key and `#` comments are fine) and review
+   changes to it like code: **whoever can add a line to it can read what is encrypted afterwards.**
+3. `texcret texcret --recipients recipients.txt --in-file docs.md` (or `encrypt --recipients`). With only
+   `--recipients`, no stored secrets, password or security key are used, so it suits pre-commit and CI.
+   It prints each recipient's label and key ID, and a fingerprint of the whole set of keys. Pass that as
+   `--recipients-fingerprint <hex>` and it refuses to encrypt (exit 11) if a key was added, removed or
+   swapped; order, labels and comments don't matter. Keep the pinned value where someone who can change
+   `recipients.txt` can't change it too, such as CI settings: next to the file, it only catches mistakes.
+   It covers the file's keys, not passwords or security keys added on the command line. Adding `--security-key` adds that key's epoch key;
+   `--password` opens the stored secrets and adds those (`--arg-passwords` makes it a recipient itself).
+   For pre-commit there is a ready hook, `texcret-recipients`.
+
+Readers open it on the site with their authenticator, or with `--security-key` in the CLI. The key is
+X-Wing (post-quantum ML-KEM-768 combined with X25519), derived from the credential's PRF each time; it
+isn't stored, and the bridge page doesn't send it.
+
+- With `--recipients`, new blocks always get a header of their own (about 1.6 KB of base64 per recipient
+  and run). Existing blocks stay as they are. An existing header is never reused on the strength of an
+  X-Wing key: whoever has the public keys could have planted it, to read what is added.
+- A reader removed from `recipients.txt` can't read what is encrypted afterwards, but still everything
+  before.
+- Anyone with the public keys can encrypt, so a readable texcret doesn't prove who wrote it.
+- Lose a credential and its key is gone: enroll at least two. The key has no epochs: if it ever leaks,
+  everything encrypted for it, before and after, is readable.
 
 ### Load secrets
 
@@ -310,6 +340,9 @@ check the pins, and that unwrapped files match the recorded upstream hashes. To 
 file from the npm tarball (`npm pack <name>@<version>`) the same way, then update its path and hash in
 `Texcret.VENDOR` (`openssl dgst -sha384 -binary <file> | base64`) and the upstream hash in
 `tests/js/passwords.test.mjs`.
+
+X-Wing (`public/vendor/noble-post-quantum-0.7.1/`) is bundled from pinned npm versions by
+`tools/vendor_xwing.sh`, and checked against the draft's test vectors like the Python one.
 
 Pages that embed `texcret.js` from another origin need it served with CORS (GitHub Pages does), and a
 Content-Security-Policy, if any, must allow `'wasm-unsafe-eval'` for Argon2id. Pages opened from

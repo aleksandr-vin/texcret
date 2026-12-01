@@ -67,6 +67,7 @@ export const vectorsV3 = JSON.parse(readFileSync(`${ROOT}tests/vectors/v3.json`,
 export async function useCredentials(T, creds) {
   for (const c of creds) {
     if (c.type === "prf") await T._addPrfKey(b64ToU8(c.cred_hash_b64), c.epoch, b64ToU8(c.key_b64));
+    else if (c.type === "xwing") await T._addKemKey(b64ToU8(c.seed_b64));
     else useCredential(T, c);
   }
 }

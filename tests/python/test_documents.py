@@ -58,7 +58,7 @@ def test_adding_a_block_reuses_the_header(tmp_path):
 
 def test_header_that_does_not_open_blocks_adding(tmp_path):
     one = texcret(tmp_path, tb("one"))
-    with pytest.raises(ValueError, match="none of the loaded secrets"):
+    with pytest.raises(ValueError, match="none of the loaded"):
         texcret(tmp_path, one + tb("two"), passwords=["some other password"])
 
 
@@ -98,7 +98,7 @@ def test_rolled_back_header_rejects_newer_block(tmp_path, capsys):
     v2 = texcret(tmp_path, v1 + tb("two"))
     rolled = md_of(v1, 0) + md_of(v2, 1) + md_of(v2, 2)
     out = detexcret(tmp_path, rolled)
-    assert "two" not in out and tb("one") in out
+    assert tb("two") not in out and tb("one") in out
     assert "not listed in its document header" in said(capsys)
     assert kinds(out) == ["DocHeader", "DocBlock"]  # header kept: a block still needs it
 
@@ -113,7 +113,7 @@ def test_unlisted_block_is_not_added_to_the_manifest(tmp_path, capsys):
     unlisted = found[2].obj.block_id
     assert unlisted not in found[0].obj.block_ids and len(found[0].obj.block_ids) == 2
     out = detexcret(tmp_path, v3_text)
-    assert tb("one") in out and tb("three") in out and "two" not in out
+    assert tb("one") in out and tb("three") in out and tb("two") not in out
 
 
 def test_deleted_block_warns(tmp_path, capsys):

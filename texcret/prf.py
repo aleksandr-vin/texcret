@@ -18,6 +18,9 @@ DEFAULT_EPOCH = 1
 MAX_EPOCHS = 8  # one per touch: a hostile file must not ask for dozens of touches
 
 
+NO_PRF = "no PRF credential for this origin on the key; register one on the bridge page"
+
+
 class PrfError(ValueError):
     """The security key could not give an epoch key."""
 
@@ -30,6 +33,24 @@ def twice_hashed_salt(epoch: int) -> bytes:
     """What gives a correct client the key of one that applies the WebAuthn PRF prefix and hash twice
     (Safari 26.4 and Orion on macOS, for security keys; see the README)."""
     return hashlib.sha256(b"WebAuthn PRF\0" + epoch_salt(epoch)).digest()
+
+
+def kem_salts() -> t.Dict[str, bytes]:
+    """PRF inputs for a credential's X-Wing seed, and for the one a double-hashing browser got."""
+    salt = hashlib.sha256(b"texcret/kem/v1").digest()
+    return {"first": salt, "second": hashlib.sha256(b"WebAuthn PRF\0" + salt).digest()}
+
+
+def needs_kem(blobs: t.Iterable[bytes]) -> bool:
+    """Whether some v3 object here has an X-Wing recipient."""
+    for blob in blobs:
+        try:
+            obj = v3.parse(blob)
+        except ValueError:
+            continue
+        if any(r.key_id for r in getattr(obj, "recipients", [])):
+            return True
+    return False
 
 
 def cred_hash(credential_id: bytes) -> bytes:
@@ -57,12 +78,13 @@ def epochs_in(blobs: t.Iterable[bytes]) -> t.Dict[int, t.Set[bytes]]:
 def writers(
     secrets: t.Sequence[v3.Secret], epoch: int, warn: t.Callable[[str], None] = lambda m: None
 ) -> t.List[v3.Secret]:
-    """The secrets new content is encrypted for: PRF keys of the current epoch.
+    """The secrets new content is encrypted for: PRF keys of the current epoch (public keys come from
+    a recipients file, not from here).
 
     largeBlob secrets are read-only since #5, and PRF keys of other epochs are only for reading.
     """
     out = [s for s in secrets if isinstance(s, v3.PrfKey) and s.epoch == epoch and not s.read_only]
-    legacy = sum(not isinstance(s, v3.PrfKey) for s in secrets)
+    legacy = sum(isinstance(s, bytes) for s in secrets)
     if legacy:
         warn(
             f"WARNING: {legacy} largeBlob secret(s) are read-only now and will NOT open what is encrypted here. "
@@ -135,11 +157,10 @@ def _client(device, origin: str, pin: t.Callable[[], str], say: t.Callable[[str]
     )
 
 
-def _evaluate(client, rp_id: str, epoch: int) -> t.List[v3.PrfKey]:
-    """One touch: an epoch's key and its read-only twice-hashed one, for every PRF credential of this RP."""
+def _evaluate(client, rp_id: str, salts: t.Dict[str, bytes]) -> t.List[t.Tuple[bytes, bytes, bytes]]:
+    """One touch: (credential ID, first, second result) of every PRF credential of this RP."""
     from fido2.webauthn import PublicKeyCredentialRequestOptions
 
-    salts = {"first": epoch_salt(epoch), "second": twice_hashed_salt(epoch)}
     # No allow list, even for later touches: with one, CTAP answers for a single credential.
     selection = client.get_assertion(
         PublicKeyCredentialRequestOptions(
@@ -149,17 +170,23 @@ def _evaluate(client, rp_id: str, epoch: int) -> t.List[v3.PrfKey]:
             extensions={"prf": {"eval": salts}},
         )
     )
-    keys = []
+    found = []
     for n in range(len(selection.get_assertions())):
         resp = selection.get_response(n)
         # attributes, not mapping access: that one gives base64 text
         out = getattr(resp.client_extension_results, "prf", None)
         results = out and out.results
         if results:  # credentials without PRF (largeBlob era) give nothing
-            keys += [
-                v3.PrfKey(cred_hash(resp.raw_id), epoch, bytes(results.first)),
-                v3.PrfKey(cred_hash(resp.raw_id), epoch, bytes(results.second), read_only=True),
-            ]
+            found.append((resp.raw_id, bytes(results.first), bytes(results.second)))
+    return found
+
+
+def _epoch_keys(client, rp_id: str, epoch: int) -> t.List[v3.PrfKey]:
+    """An epoch's key and its read-only twice-hashed one, for every credential."""
+    salts = {"first": epoch_salt(epoch), "second": twice_hashed_salt(epoch)}
+    keys = []
+    for cid, key, twice in _evaluate(client, rp_id, salts):
+        keys += [v3.PrfKey(cred_hash(cid), epoch, key), v3.PrfKey(cred_hash(cid), epoch, twice, read_only=True)]
     return keys
 
 
@@ -167,14 +194,17 @@ def read_security_key(
     origin: str,
     epochs: Epochs,
     say: t.Callable[[str], None] = print,
-) -> t.List[v3.PrfKey]:
-    """Epoch keys of this origin's PRF credentials on the plugged-in security key (PIN and touch)."""
+    kem: bool = False,
+) -> t.List[v3.Secret]:
+    """Epoch keys of this origin's PRF credentials on the plugged-in security key (PIN and touch), and
+    with `kem` their X-Wing secret keys (one more touch)."""
     url = urlparse(origin)
     rp_id = url.hostname
     if not rp_id or (url.scheme != "https" and rp_id != "localhost"):
         raise PrfError(f"not an https origin: {origin!r}")
     ask_pin = lru_cache(maxsize=1)(lambda: getpass("Security key PIN: "))  # once for all touches
     keys: t.List[v3.PrfKey] = []
+    kem_keys: t.List[v3.KemKey] = []
     devices: t.List[t.Any] = []
     try:
         devices = _devices()
@@ -186,15 +216,26 @@ def read_security_key(
         # epochs no file uses with them (junk in a hostile file, say) cost nothing.
         todo = sorted(epochs, key=lambda e: (epochs[e] is not None, e))
         while todo:
-            keys += _evaluate(client, rp_id, todo.pop(0))
+            keys += _epoch_keys(client, rp_id, todo.pop(0))
             mine = {k.cred_hash for k in keys}
             if not mine:
-                raise PrfError("no PRF credential for this origin on the key; register one on the bridge page")
+                raise PrfError(NO_PRF)
             todo = [e for e in todo if epochs[e] is None or epochs[e] & mine]
             room = MAX_EPOCHS - len({k.epoch for k in keys})
             if len(todo) > room:
                 say(f"Warning: {len(todo) - room} epoch(s) skipped; at most {MAX_EPOCHS} are read at once.")
                 todo = todo[:room]
+        if kem:
+            try:
+                seeds = _evaluate(client, rp_id, kem_salts())
+                kem_keys = [v3.KemKey(s, read_only=twice) for _, *pair in seeds for s, twice in zip(pair, (False, True))]
+            except Exception as e:
+                if not keys:
+                    raise
+                say(f"Warning: X-Wing key not read ({_explain(e)}); going on with the epoch keys.")
+                seeds = []
+            if not seeds and not keys:
+                raise PrfError(NO_PRF)
     except PrfError:
         raise
     except Exception as e:  # fido2 and the OS raise many types, and none should end in a traceback
@@ -203,4 +244,4 @@ def read_security_key(
         for d in devices:
             if hasattr(d, "close"):
                 d.close()
-    return keys
+    return [*keys, *kem_keys]

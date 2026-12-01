@@ -236,6 +236,7 @@ def prep_secrets(
     reset_external_cache: bool,
     security_key: bool = False,
     epochs: prf.Epochs = {prf.DEFAULT_EPOCH: None},
+    kem: bool = False,
 ):
     pwds: t.List[str] = []
     for i, p in enumerate(password or [], start=1):
@@ -287,13 +288,19 @@ def prep_secrets(
         raise typer.Exit(11) from None
     if security_key:
         try:
-            storage_secrets += prf.read_security_key(origin, epochs)
+            storage_secrets += prf.read_security_key(origin, epochs, kem=kem)
         except prf.PrfError as e:
             typer.secho(str(e), fg="red")
             raise typer.Exit(11) from None
     storage_secrets = list(dict.fromkeys(storage_secrets))
     used_passwords = storage.get("passwords", [])
 
+    if pwds and storage == {} and not use_arg_passwords:
+        typer.secho(
+            "WARNING: the given password(s) opened nothing and are not used as recipients "
+            "(--arg-passwords makes them recipients).",
+            fg="yellow",
+        )
     if use_arg_passwords:
         used_passwords = list(dict.fromkeys(used_passwords + pwds))
     else:

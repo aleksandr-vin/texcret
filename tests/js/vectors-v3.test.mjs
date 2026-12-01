@@ -99,7 +99,7 @@ for (const n of N) {
     else {
       assert.doesNotMatch(err, NO_KEY);
       assert.doesNotMatch(err, NO_HEADER);
-      assert.match(err, /modified|not listed|version|kind|flags|Truncated|iterations|length|recipients|PBKDF2 work|Argon2id|PRF|encoded data/i);
+      assert.match(err, /modified|not listed|version|kind|flags|Truncated|iterations|length|recipients|PBKDF2 work|Argon2id|PRF|X-Wing|encoded data/i);
     }
   });
 }

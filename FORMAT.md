@@ -40,7 +40,7 @@ recipient = type (1) | len (2) | body (len)
 | 0x00 | largeBlob secret: `salt (16) | wrapIv (12) | wrappedKey (48)`                         |
 | 0x01 | password: `kdf (1) | kdf params | salt (16) | wrapIv (12) | wrappedKey (48)`          |
 | 0x02 | WebAuthn PRF: `credHash (8) | epoch (4) | salt (16) | wrapIv (12) | wrappedKey (48)`  |
-| 0x03 | reserved: X-Wing public key (#6)                                                     |
+| 0x03 | X-Wing public key: `keyId (8) | ct (1120) | wrapIv (12) | wrappedKey (48)`            |
 
 Password KDFs:
 
@@ -55,7 +55,7 @@ read-only: blobs written before Argon2id still open and no new recipient is crea
 blocks to a document keeps its header's recipients, so a PBKDF2 recipient stays until the file is
 detexcreted and texcreted again; `texcret texcret` warns.)
 
-Record sizes: largeBlob body 76 bytes, PRF body 88 bytes, PBKDF2 password body 81 bytes, Argon2id password body 86
+Record sizes: largeBlob body 76 bytes, PRF body 88 bytes, X-Wing body 1188 bytes, PBKDF2 password body 81 bytes, Argon2id password body 86
 bytes.
 
 Denial-of-service limits (readers reject the object):
@@ -95,6 +95,20 @@ browsers got; writers never use it. `epoch` tells the reader which `N` to evalua
 bytes of SHA-256(credential ID): a hint for tools, not used to decide what opens. Readers evaluate at
 most 8 epochs at once, and may skip epochs whose recipients all name other credentials; writers use one, the current epoch (default 1).
 
+X-Wing recipients (draft-connolly-cfrg-xwing-kem-11, the same as -10: ML-KEM-768 + X25519) need only a
+public key to write:
+
+```
+(ss, ct) = X-Wing.Encapsulate(publicKey)
+keyId    = SHA-256(publicKey)[0..8]
+wrapKey  = HKDF(ikm = ss, salt = SHA-256(ct), info = "texcret/v3/xwing-wrap" | keyId, 32)
+```
+
+The secret key is the 32-byte X-Wing seed `PRF(credential, SHA-256("texcret/kem/v1"))`, derived when
+needed and never stored; readers also try the twice-hashed seed (as for epoch keys above). Readers skip
+recipients whose `keyId` isn't theirs. The draft isn't an RFC: a changed KEM would get a new type.
+Public keys are written as `texcret1pq` + unpadded base64url of `publicKey (1216) | SHA-256(publicKey)[0..4]`.
+
 A recipient of an unknown type, or a password recipient with an unknown KDF, is skipped (forward
 compatibility). The `len` field lets readers skip it. A known type whose body has the wrong length
 is a hard error.
@@ -109,7 +123,7 @@ where `prefix` is the 9 common bytes and `context` is `dataIv` (sealed) or `docI
 header). Moving a wrap to another position, retyping it or moving it to another object makes it
 fail to open.
 
-Writers list PRF keys first, then passwords (largeBlob secrets came first, before they became
+Writers list PRF keys first, then X-Wing keys, then passwords (largeBlob secrets came first, before they became
 read-only); readers try secrets before passwords
 (HKDF is cheap, password KDFs are slow) and stop at the first recipient that opens.
 
@@ -127,7 +141,8 @@ prefix (9) | dataIv (12) | nameLen (2) | name (UTF-8) | recipients | ciphertext
 - `name` is the file name for `texcret encrypt`, `"---"` for inline texcrets. It is
   authenticated; readers still use only its last path component.
 
-Writer randomness order: dataKey (32), dataIv (12), then per recipient salt (16), wrapIv (12).
+Writer randomness order: dataKey (32), dataIv (12), then per recipient salt (16), wrapIv (12) (only
+wrapIv for X-Wing, besides its encapsulation).
 
 ### Document header (kind 0x02)
 
@@ -165,8 +180,16 @@ copies of a block (no longer listed) and, as a warning, deleted blocks (listed b
 Identical copies of a header are treated as one. Two different headers with the same `docId` make
 every block of that document fail.
 
+A file can hold several documents. A writer that has only public keys can't change an existing header
+(its tag needs the document key), so `texcret texcret --recipients` puts new blocks in a document of
+their own. Writers must not add blocks to a header they opened only with an X-Wing key: anyone with the
+public keys can make such a header, and knows its document key.
+
 Not detected:
 
+- who wrote a document or sealed blob with X-Wing recipients: anyone with the public keys can write one.
+  Public-key recipients give confidentiality, not sender authenticity;
+- a whole document (header and its blocks) deleted from a file that holds several;
 - rolling back a whole file (header and blocks together);
 - blocks reordered or duplicated within a document (the manifest order isn't enforced);
 - anyone who can open a document can also write a valid header and blocks for it (the tag is an
