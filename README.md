@@ -4,8 +4,8 @@ PoC for the encryption/decryption happenning on web page. No server communicatio
 
 Page loads from server with encrypted payload. Then device can go offline.
 User authenticates **ON THE PAGE** with Yubikey: no remote calls to servers are made.
-Page reads a secret key from the Yubikey credentials (securely stored on Yubikey per registered credential:
-User x Relying Party x Page Origin) and decrypts the payload on the page.
+The authenticator computes a key for the page's origin (WebAuthn PRF), and the page uses it to decrypt
+the payload. Before #5 it read a secret stored on the Yubikey (largeBlob); such payloads still open.
 When user wants to hide page payload again, they refresh or close the page.
 
 ## Live demo
@@ -15,7 +15,7 @@ Go to [https://aleksandr.vin/texcret/demo.html](https://aleksandr.vin/texcret/de
 ## Usage
 
 To encrypt texts we'll need secrets. Secrets are loaded **ON THE PAGE** from
-Yubikey [largeBlob](https://github.com/w3c/webauthn/wiki/Explainer:-WebAuthn-Large-Blob-Extension), passkey or password.
+a security key or passkey ([WebAuthn PRF](https://www.w3.org/TR/webauthn-3/#prf-extension)), or a password.
 
 The result cipertexts are called _**texcrets**_. You can load many secrets before encrypting,
 then it will be possible to read the resulting *texcret* with any of the secret.
@@ -37,29 +37,72 @@ Want to encrypt/decrypt or _texcret/detexcret_ files from CLI? — Possible, see
 All secrets except passwords are bond to origin of the page, works in secure context (over HTTPS). So you'll need to register key from the same origin, which
 you plan to use them.
 
-### Yubikey
+### Security keys and passkeys
 
-You'll need Yubikey 5C NFC with fw 5.7+, which support largeBlobs.
+Texcret uses the WebAuthn **PRF** extension: the authenticator computes a key for your origin after a
+touch and user verification (PIN or biometrics), and the page keeps it in memory, non-extractable (the
+bridge page keeps the raw key, to send it), and drops it when the page is hidden. After that,
+encrypting is refused until you authenticate again or press **Forget everything**, so no credential is
+left out unnoticed. Nothing is stored on the authenticator except the credential itself.
 
-You can check for support with something like this:
+- A security key needs CTAP2 `hmac-secret` (YubiKey 5 series) and a PIN. Passkeys in iCloud Keychain,
+  Google Password Manager and Windows Hello work where the browser and OS support PRF.
+- **Register at least two authenticators, or add a strong password.** Losing all of them loses the
+  content.
+- **Some browsers compute a wrong key for security keys**, see below. Passkeys aren't affected.
+- **NOTE that iOS will share passkeys to your devices via iCloud.**
 
-    brew install libfido2
-    fido2-token -L
-    fido2-token -I ioreg://4337239362 | grep largeBlobs
+Keys belong to an *epoch* (`Texcret.epoch`, CLI `--epoch`, default 1), so a later rotation can move to
+new keys. Each epoch costs a touch. `texcret texcret` refuses to add blocks to a document whose
+header is for another epoch.
 
-You want to see smth. like:
+Epochs limit what a leaked epoch key opens. They don't protect against a compromised origin: any script
+on it (or on another page with the same RP ID) can ask for any epoch, with one touch, because the
+salts are public. And a hostile texcret that copies a real credential's hash can use up the 8 epochs
+read at once (the current epoch always gets through).
 
-```
-options: ... largeBlobs ...
-```
+Pages that call `registerNewCredentialAndLoadSecret` or `authenticateAndLoadSecret` keep working; they
+now do `registerPrfCredential` and `authenticate`.
 
-Then Yubikey supports FIDO2 CTAP 2.1 features (✅ firmware ≥ 5.7).
+#### Browsers that get security keys wrong
 
-### Passkey
+For security keys, some browsers hash the PRF salt twice and so get a different key than everyone else
+(measured 2026-12-01 with a YubiKey 5 NFC):
 
-If you don't have a Yubikey that supports largeBlobs, you can use platform's passkey.
+| Browser | Security keys |
+|---|---|
+| Safari 26.4 and Orion 1.1.4 on macOS 26.4.1 | **wrong** (hashed twice) |
+| Chrome 158 on macOS, Safari 26.6.1 and Orion on iOS 26.6.2, the CLI | correct |
 
-**NOTE that iOS will share passkey to your devices via iCloud.**
+A page can't detect this: the wrong key is stable and looks like any other. So sign-in and the CLI also
+compute the twice-hashed key and use it **for decrypting only**. What an affected browser encrypts opens
+everywhere, also after the browser is fixed. An affected browser can't open what others encrypted for
+the security key; use another browser or recipient. Passkeys aren't affected.
+
+Other bugs are possible ([WebKit 311099](https://bugs.webkit.org/show_bug.cgi?id=311099) was one).
+To be sure before you encrypt with a security key in a browser, check it against the CLI's library:
+
+1. Register a PRF credential on the key, open `prf-check.html` on the same site, and press 1 to 4.
+2. From a checkout of this repo, with the key plugged in over USB:
+   `uv run python tools/prf_check.py https://<host>`
+3. Lines 1, 3 and 4 must show the same fingerprints as the "correct" line for the same `cred`, and line
+   2 the same two swapped. A match with "if it hashed twice" is the bug above.
+
+Both use test salts and print short fingerprints, never real keys.
+
+#### Coming from largeBlob
+
+Earlier versions stored a secret in the key's largeBlob. That is read-only now: texcrets made with it
+still open (one sign-in reads both a credential's PRF keys and its largeBlob secret), but nothing new is
+encrypted for it, and both the pages and the CLI say so when a largeBlob secret is loaded.
+
+1. Register a PRF credential for each authenticator (**Register key**). Old credentials usually can't
+   do PRF, so this makes a new one next to it.
+2. Encrypt with the new credential from then on.
+3. To move old content, `texcret detexcret` it with the largeBlob secret loaded and `texcret texcret` it
+   again. Keep the old credential until that is done.
+
+On a page that mixes both, one sign-in opens what the chosen credential can open.
 
 ### Password
 
@@ -69,8 +112,8 @@ If you want you can use password as well. Read this first:
 published page, a backup, a leaked file) can guess passwords on their own hardware, at their own
 pace, for as long as they like. Nothing rate-limits them and the ciphertext never changes. Argon2id
 (64 MiB, 3 passes per guess) makes each guess expensive, but a guessable password is still
-guessable. For anything important use a largeBlob/passkey secret instead, or in addition (the
-planned WebAuthn PRF and public-key recipients, #5 and #6, are the better long-term options).
+guessable. For anything important use a PRF credential instead, or in addition (the planned
+public-key recipients, #6, will be another option).
 
 So texcret refuses weak passwords when encrypting (never when decrypting):
 
@@ -144,9 +187,34 @@ The command to load the secrets is this:
 
 Check help for options. You'll need cert and key for the local server, see *Running locally* section above in this documentation.
 
-Beware that bridge page will self-encrypt secrets, so to use them you'll need to posess at lease one secret.
-That could be an extra one password you loaded on the bridge page before sending secrets to back CLI and then you provide this exact password for the commands that use these secrets.
+Beware that bridge page will self-encrypt secrets, so to use them you'll need a password:
+an extra one you loaded on the bridge page before sending secrets back to the CLI, which you then provide to the commands that use these secrets.
 You can also force excluding that password from use in encryption/decryption with `--no-arg-passwords`.
+
+The bridge page sends the epoch keys of the requested epochs (`--epoch`, repeatable), never anything a
+credential could be rebuilt from, plus the loaded passwords and any legacy largeBlob secrets. All of it
+is encrypted with the loaded passwords only, so it needs one, and it is only sent to this computer.
+
+### Use a security key directly
+
+With a security key plugged in over USB, no bridge page and no stored secrets are needed:
+
+    texcret texcret --security-key --origin https://aleksandr.vin --in-file docs.md
+    texcret detexcret --security-key --origin https://aleksandr.vin --in-file docs.md
+
+It uses the PRF credentials registered on a page of that origin (RP ID = the host name) and asks for
+the key's PIN and a touch. If secrets are stored for the origin too, they must open (give their
+password, or `--no-force-secrets` to leave them out). On Windows, run it as administrator. `encrypt` and `decrypt` take the option too.
+
+To check it with a real key:
+
+1. Open the bridge or demo page on the origin, **Register key** on the security key (not a platform
+   passkey), and encrypt something. Save the ciphertext: `base64 -d > t.enc`.
+2. `texcret decrypt --security-key --origin https://<host> --no-force-secrets t.enc` must ask for the PIN
+   and a touch, and write the plaintext.
+3. `echo hi > t2 && texcret encrypt --security-key --origin https://<host> t2`, then paste
+   `base64 < t2.enc` into the page's ciphertext field, **Authenticate** and decrypt.
+4. Repeat 2 with a different key plugged in: it must refuse.
 
 ### List secrets
 
@@ -222,6 +290,7 @@ Run both test suites (Python and JS check the same vectors in `tests/vectors/`, 
 
     uv run pytest
     npm test        # Node ≥ 22, no dependencies to install
+    npm run test:browser   # WebAuthn PRF in real Chrome with a virtual authenticator (not in CI)
 
 `tests/vectors/v3.json` and `tests/vectors/v2.json` hold deterministic ciphertexts built by the
 Python code (`tests/vectors/generate_v3.py`, `generate_v2.py`). The JS suite loads `public/texcret.js`

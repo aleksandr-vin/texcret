@@ -26,7 +26,7 @@ from .constants import (
     SALT_LEN,
     WRAP_IV_LEN,
 )
-from . import v3
+from . import prf, v3
 from .pinentry import call_pinentry_getpin, clear_pinentry_external_cache, PinentryError
 
 
@@ -156,7 +156,7 @@ def unwrap_data_key(
     Secrets are tried before passwords (cheap HKDF before slow PBKDF2), and the
     search stops at the first success.
     """
-    candidates = [lambda salt, s=s: derive_wrapkey_from_passkey(s, salt) for s in secrets]
+    candidates = [lambda salt, s=s: derive_wrapkey_from_passkey(s, salt) for s in secrets if isinstance(s, bytes)]
     candidates += [lambda salt, p=p: derive_wrapkey_from_password(p, salt) for p in passwords]
     for wrapkey_for in candidates:
         for r in hdr.recipients:
@@ -222,6 +222,7 @@ def open_storage(origin, pwds):
     storage_secretsB64 = storage["secretsB64"]
     storage_passwords = storage["passwords"]
     print(f"{len(storage_secretsB64)} secrets decrypted")
+    print(f"{len(storage.get('prf', []))} PRF epoch keys decrypted")
     print(f"{len(storage_passwords)} passwords decrypted")
     return storage
 
@@ -233,6 +234,8 @@ def prep_secrets(
     force_secrets: bool,
     allow_external_password_cache: bool,
     reset_external_cache: bool,
+    security_key: bool = False,
+    epochs: prf.Epochs = {prf.DEFAULT_EPOCH: None},
 ):
     pwds: t.List[str] = []
     for i, p in enumerate(password or [], start=1):
@@ -263,13 +266,31 @@ def prep_secrets(
             "[blue](It could be that a password obtained from cache was wrong or outdated, "
             "try resetting the cache with [cyan bold]--reset-external-cache[/cyan bold])[/blue]"
         )
-    if storage == {} and force_secrets:
+    # --security-key needs no storage, but storage that exists and doesn't open (a mistyped password)
+    # still stops: its recipients would silently be left out.
+    nothing_stored = not list_state_secrets(origin)
+    if storage == {} and force_secrets and not (security_key and nothing_stored):
         typer.secho("Can't proceed without secrets.", fg="red")
         raise typer.Abort(11)
     storage_secrets = [
         base64.decodebytes(s.encode(encoding="utf-8"))
         for s in storage.get("secretsB64", [])
     ]
+    try:
+        storage_secrets += [
+            v3.PrfKey(base64.b64decode(k["credHashB64"]), k["epoch"], base64.b64decode(k["keyB64"]), read_only)
+            for name, read_only in (("prf", False), ("prfReadOnly", True))
+            for k in storage.get(name, [])
+        ]
+    except (ValueError, TypeError, KeyError):
+        typer.secho("The stored PRF keys are damaged; load the secrets again.", fg="red")
+        raise typer.Exit(11) from None
+    if security_key:
+        try:
+            storage_secrets += prf.read_security_key(origin, epochs)
+        except prf.PrfError as e:
+            typer.secho(str(e), fg="red")
+            raise typer.Exit(11) from None
     storage_secrets = list(dict.fromkeys(storage_secrets))
     used_passwords = storage.get("passwords", [])
 

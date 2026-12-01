@@ -58,11 +58,19 @@ def b64(b: bytes) -> str:
     return base64.b64encode(b).decode()
 
 
+def prf_json(k: v3.PrfKey) -> dict:
+    return {"type": "prf", "cred_hash_b64": b64(k.cred_hash), "epoch": k.epoch, "key_b64": b64(k.key)}
+
+
 def creds(vid: str, spec: list) -> tuple[list, list, list]:
-    """spec: "S" (largeBlob secret) or a password string. Secrets first, like the encoders."""
+    """spec: "S" (largeBlob secret), an int (PRF key of that epoch) or a password. In encoder order."""
     secrets = [fixed(f"{vid}/secret/{i}", 32) for i, c in enumerate(spec) if c == "S"]
-    passwords = [c for c in spec if c != "S"]
+    prf = [v3.PrfKey(fixed(f"{vid}/cred/{i}", 8), c, fixed(f"{vid}/prf/{i}", 32))
+           for i, c in enumerate(spec) if isinstance(c, int)]
+    passwords = [c for c in spec if c != "S" and not isinstance(c, int)]
     listed = [{"type": "secret", "secret_b64": b64(s)} for s in secrets]
+    listed += [prf_json(k) for k in prf]
+    secrets += prf
     listed += [{"type": "password", "password": p} for p in passwords]
     return secrets, passwords, listed
 
@@ -194,6 +202,12 @@ def main() -> None:
                v3.ARGON2_DEFAULT),
         document("doc-argon2", [b"argon block one", "two ✓".encode()], [S, "argon document passphrase 42"],
                  ARGON2_TEST),
+        # WebAuthn PRF (#5)
+        sealed("sealed-prf", "---", b"Opened by a WebAuthn PRF epoch key\n", [1]),
+        sealed("sealed-prf-mixed", "---", "PRF 🔑, two credentials, two epochs".encode(),
+               [1, 4294967295, "first password, then several more words!"], ARGON2_TEST),
+        document("doc-prf", [b"prf block one", "two ✓".encode()], [1, 2, "argon document passphrase 42"], ARGON2_TEST),
+        sealed("sealed-prf-and-largeblob", "---", b"migration: both", ["S", 1]),
     ]
     by_id = {v["id"]: v for v in vectors}
 
@@ -234,6 +248,8 @@ def main() -> None:
         bytes([v3.R_PASSWORD]) + struct.pack(">HBI", 81, v3.KDF_PBKDF2, 7_000_000) + fixed(f"heavy/{i}", 76)
         for i in range(3)
     )
+    prf_v = by_id["sealed-prf"]
+    prf_rec = 9 + 12 + 2 + 3 + 2  # type1 len2 credHash8 epoch4 ...
     a2 = by_id["sealed-argon2-password"]
     a2b = base64.b64decode(a2["blob_b64"])
     a2_rec = 9 + 12 + 2 + 3 + 2  # the only (password) record: type1 len2 kdf1 memory4 iterations4 parallelism1
@@ -307,6 +323,19 @@ def main() -> None:
         {"id": "doc-header-wrong-password", "header_b64": doc["header_b64"],
          "blob_b64": doc["blocks"][0]["blob_b64"],
          "use": [{"type": "password", "password": "not the document password"}], "expect": "no-key"},
+        {"id": "prf-wrong-key", "blob_b64": prf_v["blob_b64"],
+         "use": [{**prf_v["credentials"][0], "key_b64": b64(fixed("unrelated prf", 32))}], "expect": "no-key"},
+        {"id": "prf-key-used-as-largeblob", "blob_b64": prf_v["blob_b64"],
+         "use": [{"type": "secret", "secret_b64": prf_v["credentials"][0]["key_b64"]}], "expect": "no-key"},
+        {"id": "largeblob-used-as-prf-key", "blob_b64": secret_v["blob_b64"],
+         "use": [{"type": "prf", "cred_hash_b64": b64(bytes(8)), "epoch": 1,
+                  "key_b64": secret_v["credentials"][0]["secret_b64"]}], "expect": "no-key"},
+        {"id": "prf-epoch-changed", "blob_b64": set_byte(prf_v["blob_b64"], prf_rec + 3 + 8 + 3, 2),
+         "use": prf_v["credentials"], "expect": "error"},
+        {"id": "prf-credential-hint-changed", "blob_b64": flip(prf_v["blob_b64"], prf_rec + 3),
+         "use": prf_v["credentials"], "expect": "error"},
+        {"id": "prf-bad-record-length", "blob_b64": set_byte(prf_v["blob_b64"], prf_rec + 2, 87),
+         "use": prf_v["credentials"], "expect": "error"},
         {"id": "argon2-wrong-password", "blob_b64": a2["blob_b64"],
          "use": [{"type": "password", "password": "correct horse battery stapler"}], "expect": "no-key"},
         {"id": "argon2-params-changed", "blob_b64": a2_with(a2_mem, ">I", 2048),  # valid, but not what wrapped it

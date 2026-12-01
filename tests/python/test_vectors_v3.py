@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-from conftest import ROOT, VECTORS_DIR, kdf_of
+from conftest import ROOT, VECTORS_DIR, kdf_of, secrets_of
 from texcret import v3
 from texcret.utils import open_blob
 
@@ -19,7 +19,7 @@ b64d = base64.b64decode
 
 def split(creds):
     return (
-        [b64d(c["secret_b64"]) for c in creds if c["type"] == "secret"],
+        secrets_of(creds),
         [c["password"] for c in creds if c["type"] == "password"],
     )
 

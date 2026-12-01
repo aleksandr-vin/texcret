@@ -39,7 +39,7 @@ recipient = type (1) | len (2) | body (len)
 |------|--------------------------------------------------------------------------------------|
 | 0x00 | largeBlob secret: `salt (16) | wrapIv (12) | wrappedKey (48)`                         |
 | 0x01 | password: `kdf (1) | kdf params | salt (16) | wrapIv (12) | wrappedKey (48)`          |
-| 0x02 | reserved: WebAuthn PRF (#5)                                                          |
+| 0x02 | WebAuthn PRF: `credHash (8) | epoch (4) | salt (16) | wrapIv (12) | wrappedKey (48)`  |
 | 0x03 | reserved: X-Wing public key (#6)                                                     |
 
 Password KDFs:
@@ -55,7 +55,7 @@ read-only: blobs written before Argon2id still open and no new recipient is crea
 blocks to a document keeps its header's recipients, so a PBKDF2 recipient stays until the file is
 detexcreted and texcreted again; `texcret texcret` warns.)
 
-Record sizes: largeBlob body 76 bytes, PBKDF2 password body 81 bytes, Argon2id password body 86
+Record sizes: largeBlob body 76 bytes, PRF body 88 bytes, PBKDF2 password body 81 bytes, Argon2id password body 86
 bytes.
 
 Denial-of-service limits (readers reject the object):
@@ -77,6 +77,24 @@ doesn't match. If nothing else opens the object, readers report that failure.
 
 largeBlob wrap key: `HKDF(ikm = secret, salt, info = "YK-largeBlob-text", 32)`.
 
+largeBlob recipients are read-only: the CLI and the browser no longer create them. (Adding blocks to a
+document keeps its header's recipients, largeBlob ones included.)
+
+PRF recipients wrap with an *epoch key* of one credential:
+
+```
+KEK_N   = PRF(credential, SHA-256("texcret/epoch/" | N))     N in ASCII decimal, 0..2^32-1
+wrapKey = HKDF(ikm = KEK_N, salt, info = "texcret/v3/prf-wrap", 32)
+```
+
+`PRF` is the WebAuthn `prf` extension with user verification (CTAP2 `hmac-secret` over
+`SHA-256("WebAuthn PRF" | 0x00 | input)`), so a browser and a CTAP client get the same key from the
+same credential and RP ID. Some browsers apply the prefix and hash twice for security keys, so readers
+also try `PRF(credential, SHA-256("WebAuthn PRF" | 0x00 | SHA-256("texcret/epoch/" | N)))`, the key those
+browsers got; writers never use it. `epoch` tells the reader which `N` to evaluate. `credHash` is the first 8
+bytes of SHA-256(credential ID): a hint for tools, not used to decide what opens. Readers evaluate at
+most 8 epochs at once, and may skip epochs whose recipients all name other credentials; writers use one, the current epoch (default 1).
+
 A recipient of an unknown type, or a password recipient with an unknown KDF, is skipped (forward
 compatibility). The `len` field lets readers skip it. A known type whose body has the wrong length
 is a hard error.
@@ -91,7 +109,8 @@ where `prefix` is the 9 common bytes and `context` is `dataIv` (sealed) or `docI
 header). Moving a wrap to another position, retyping it or moving it to another object makes it
 fail to open.
 
-Writers list largeBlob secrets first, then passwords; readers try secrets before passwords
+Writers list PRF keys first, then passwords (largeBlob secrets came first, before they became
+read-only); readers try secrets before passwords
 (HKDF is cheap, password KDFs are slow) and stop at the first recipient that opens.
 
 The KDF parameters are not in `wrapAAD`, but they are covered by the object's own authentication

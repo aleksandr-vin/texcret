@@ -1,0 +1,476 @@
+// WebAuthn PRF (#5) in public/texcret.js, with a mocked navigator.credentials.
+// tests/browser/prf.mjs runs the same flow in Chrome with a virtual authenticator.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { loadTexcret, useCredentials, vectorsV3, b64ToU8 } from "./harness.mjs";
+
+const sha = (...parts) => {
+  const h = createHash("sha256");
+  for (const p of parts) h.update(p);
+  return new Uint8Array(h.digest());
+};
+
+/** Credentials: { id, prf: bool, blob: Uint8Array|undefined }; the user always picks `chosen`. */
+function fakeAuthenticator(creds, { chosen = 0, prfSupported = true, mangle = (r) => r, uv = true, attachment, twice = false } = {}) {
+  const calls = [];
+  const enc = (id) => new TextEncoder().encode(id).buffer;
+  const same = (a, b) => Buffer.from(a).equals(Buffer.from(b));
+  const state = { calls, chosen, creds };
+  // like a browser: the salt is hashed with the WebAuthn prefix (or, with the bug, twice)
+  const hashed = (s) => sha("WebAuthn PRF\0", s);
+  const prf = (id, salt) => sha(`secret of ${id}`, state.twice ? hashed(hashed(salt)) : hashed(salt));
+  state.twice = twice;
+  state.kek = (id, epoch) => prf(id, sha(`texcret/epoch/${epoch}`));
+  state.navigator = {
+    credentials: {
+      async create({ publicKey }) {
+        calls.push(["create", publicKey]);
+        const id = `new-${creds.length}`;
+        creds.push({ id, prf: prfSupported });
+        state.chosen = creds.length - 1;
+        return { rawId: enc(id), getClientExtensionResults: () => ({ prf: { enabled: prfSupported } }) };
+      },
+      async get({ publicKey }) {
+        calls.push(["get", publicKey]);
+        const allow = publicKey.allowCredentials;
+        const c = allow ? creds.find((x) => allow.some((a) => same(a.id, enc(x.id)))) : creds[state.chosen];
+        if (!c) throw new Error("no credential");
+        const ext = {};
+        const salts = publicKey.extensions.prf?.eval;
+        if (salts && c.prf) {
+          const out = (s) => s && prf(c.id, s).buffer;
+          ext.prf = { results: mangle({ first: out(salts.first), second: out(salts.second) }) };
+        }
+        if (publicKey.extensions.largeBlob?.read && c.blob) ext.largeBlob = { blob: c.blob.slice().buffer };
+        const authenticatorData = new Uint8Array(37);
+        authenticatorData[32] = 0x01 | (uv ? 0x04 : 0);
+        return { rawId: enc(c.id), response: { authenticatorData: authenticatorData.buffer },
+          authenticatorAttachment: attachment, getClientExtensionResults: () => ext };
+      },
+    },
+  };
+  return state;
+}
+
+function load(auth, globals = {}) {
+  const r = loadTexcret({ globals: { navigator: auth.navigator, location: { hostname: "example.org" }, ...globals } });
+  r.Texcret.setRPName("test");
+  r.Texcret.setUser("u", "U");
+  return r;
+}
+const pageDoc = () => {
+  const on = {};
+  const d = { hidden: false, addEventListener: (e, f) => { on[e] = f; } };
+  d.hide = () => { d.hidden = true; on.visibilitychange?.(); };
+  d.show = () => { d.hidden = false; on.visibilitychange?.(); };
+  return d;
+};
+const gets = (auth) => auth.calls.filter(([c]) => c === "get").map(([, o]) => o);
+const text = (T, res) => T.dec.decode(res.buffer);
+
+test("registration asks for PRF, a resident key and user verification, never largeBlob", async () => {
+  const auth = fakeAuthenticator([]);
+  const { Texcret } = load(auth);
+  let loaded = 0;
+  await Texcret.registerPrfCredential(() => loaded++);
+  const [, o] = auth.calls[0];
+  assert.equal(o.authenticatorSelection.residentKey, "required");
+  assert.equal(o.authenticatorSelection.userVerification, "required");
+  assert.deepEqual(o.extensions, { prf: {} });
+  const [g] = gets(auth);
+  assert.equal(g.userVerification, "required");
+  assert.deepEqual(Buffer.from(g.extensions.prf.eval.first), Buffer.from(sha("texcret/epoch/1")));
+  assert.equal(g.extensions.largeBlob, undefined);
+  assert.equal(loaded, 1);
+  assert.equal(Texcret._prfKeys.length, 1);
+});
+
+test("an authenticator without PRF is reported, nothing is loaded", async () => {
+  const auth = fakeAuthenticator([], { prfSupported: false });
+  const { Texcret, logs } = load(auth);
+  await Texcret.registerPrfCredential(() => assert.fail("loaded"));
+  assert.equal(gets(auth).length, 0);
+  assert.equal(Texcret._loaded(), 0);
+  assert.ok(logs.some((l) => l.includes("doesn't support WebAuthn PRF")));
+});
+
+test("encrypt, then decrypt in a fresh page after authenticating; another credential can't", async () => {
+  const auth = fakeAuthenticator([{ id: "a", prf: true }, { id: "b", prf: true }]);
+  const w = load(auth).Texcret;
+  await w.authenticate();
+  const out = await w.encrypt(w.enc.encode("payload"), "---");
+  const [rec] = w.parseV3(out).recipients;
+  assert.deepEqual([rec.type, rec.epoch], [2, 1]);
+  assert.deepEqual(Buffer.from(rec.credHash), Buffer.from(sha("a").slice(0, 8)));
+
+  const r = load(auth).Texcret;
+  await r.authenticate();
+  assert.equal(text(r, await r.decrypt(out)), "payload");
+
+  auth.chosen = 1;
+  const other = load(auth);
+  await other.Texcret.authenticate();
+  assert.equal(await other.Texcret.decrypt(out), undefined);
+});
+
+test("keys are non-extractable and raw bytes are kept only when asked (bridge)", async () => {
+  const auth = fakeAuthenticator([{ id: "a", prf: true }]);
+  const T = load(auth).Texcret;
+  await T.authenticate();
+  assert.equal(T._prfKeys[0].raw, undefined);
+  assert.equal(T._prfKeys[0].key.extractable, false);
+  const B = load(auth).Texcret;
+  await B.authenticate(null, { keepRaw: true });
+  assert.deepEqual(Buffer.from(B._prfKeys[0].raw), Buffer.from(auth.kek("a", 1)));
+});
+
+test("one epoch per touch; later touches stay with the same credential; many epochs are capped", async () => {
+  const auth = fakeAuthenticator([{ id: "a", prf: true }, { id: "b", prf: true }]);
+  const { Texcret, logs } = load(auth);
+  await Texcret.authenticate(null, { epochs: [2, 3] });
+  assert.equal(gets(auth).length, 3);
+  assert.equal(gets(auth)[0].allowCredentials, undefined);
+  assert.equal(gets(auth)[1].allowCredentials.length, 1);
+  assert.deepEqual(Texcret._prfKeys.map((k) => k.epoch), [1, 2, 3]);
+  auth.calls.length = 0;
+  await Texcret.authenticate(null, { epochs: Array.from({ length: 100 }, (_, i) => i + 10) });
+  assert.equal(gets(auth).length, 8);
+  assert.ok(logs.some((l) => /9\d epoch\(s\) skipped; at most 8/.test(l)), logs.join("\n"));
+});
+
+test("encrypt writes for the current epoch only and warns about what it leaves out", async () => {
+  const blob = new Uint8Array(32).fill(7);
+  const auth = fakeAuthenticator([{ id: "a", prf: true, blob }]);
+  const { Texcret, logs } = load(auth);
+  await Texcret.authenticate(null, { epochs: [2] });
+  assert.equal(Texcret._secretsB64.length, 1);
+  Texcret.epoch = 2;
+  const recs = Texcret.parseV3(await Texcret.encrypt(Texcret.enc.encode("x"), "---")).recipients;
+  assert.deepEqual(recs.map((r) => [r.type, r.epoch]), [[2, 2]]);
+  assert.ok(logs.some((l) => l.includes("largeBlob secrets are read-only")));
+  Texcret.epoch = 3;
+  assert.equal(await Texcret.encrypt(Texcret.enc.encode("x"), "---"), undefined);
+  assert.ok(logs.some((l) => l.includes("has no key for epoch 3")));
+});
+
+test("a largeBlob-only credential still decrypts old texcrets but can't encrypt", async () => {
+  const v = vectorsV3.vectors.find((x) => x.id === "sealed-secret");
+  const auth = fakeAuthenticator([{ id: "old", prf: false, blob: b64ToU8(v.credentials[0].secret_b64) }]);
+  const { Texcret, logs } = load(auth);
+  await Texcret.authenticateAndLoadSecret(); // the pre-#5 name still works
+  assert.ok(await Texcret.decrypt(b64ToU8(v.blob_b64)));
+  assert.equal(await Texcret.encrypt(Texcret.enc.encode("x"), "---"), undefined);
+  assert.ok(logs.some((l) => l.startsWith("❌ No PRF key for epoch 1")));
+});
+
+test("a credential with neither is reported", async () => {
+  const { Texcret, logs } = load(fakeAuthenticator([{ id: "x", prf: false }]));
+  await Texcret.authenticate(() => assert.fail("loaded"));
+  assert.ok(logs.some((l) => l.includes("No PRF key and no largeBlob secret")));
+});
+
+test("decretex authenticates for the page's epochs, opens PRF documents, and forgets the keys", async () => {
+  const auth = fakeAuthenticator([{ id: "a", prf: true }]);
+  const w = load(auth).Texcret;
+  await w.authenticate(null, { epochs: [5] });
+  w.epoch = 5;
+  const out = w.b64(await w.encrypt(w.enc.encode("epoch five"), "---"));
+  auth.calls.length = 0;
+  const { Texcret } = load(auth);
+  const node = { nodeValue: out, parentElement: { style: {} } };
+  await Texcret.decretex([node]);
+  assert.equal(node.nodeValue, "epoch five");
+  assert.equal(gets(auth).length, 2, "epoch 1 (current), then epoch 5");
+  assert.equal(Texcret._prfKeys.length, 0);
+
+  const page2 = load(auth).Texcret; // a key for epoch 1 is loaded already: only the missing epoch is asked for
+  await page2.authenticate();
+  const node2 = { nodeValue: out, parentElement: { style: {} } };
+  auth.calls.length = 0;
+  await page2.decretex([node2]);
+  assert.equal(gets(auth).length, 1);
+  assert.deepEqual(Buffer.from(gets(auth)[0].extensions.prf.eval.first), Buffer.from(sha("texcret/epoch/5")));
+  assert.equal(node2.nodeValue, "epoch five");
+});
+
+test("PRF documents from the vectors open on a page", async () => {
+  const v = vectorsV3.vectors.find((x) => x.id === "doc-prf");
+  const { Texcret } = loadTexcret();
+  await useCredentials(Texcret, v.credentials.filter((c) => c.type === "prf"));
+  const nodes = [v.header_b64, ...v.blocks.map((b) => b.blob_b64)].map((t) => ({ nodeValue: t, parentElement: { style: {} } }));
+  await Texcret.decretex(nodes);
+  assert.deepEqual(nodes.slice(1).map((n) => n.nodeValue), v.blocks.map((b) => new TextDecoder().decode(b64ToU8(b.plaintext_b64))));
+});
+
+test("hiding the page drops PRF keys, and encrypt refuses to leave their owner out", async () => {
+  const document = pageDoc();
+  const auth = fakeAuthenticator([{ id: "a", prf: true }, { id: "b", prf: true }]);
+  const { Texcret, logs } = load(auth, { document, setTimeout });
+  await Texcret.loadPassword(await Texcret.genPassphrase());
+  await Texcret.authenticate(null, { keepRaw: true });
+  const raw = Texcret._prfKeys[0].raw;
+  document.show();
+  assert.equal(Texcret._prfKeys.length, 1, "only hiding drops");
+  document.hide();
+  assert.equal(Texcret._prfKeys.length, 0);
+  assert.ok(raw.every((b) => b === 0), "raw copy zeroed");
+  document.show();
+  const enc = () => Texcret.encrypt(Texcret.enc.encode("x"), "---");
+  assert.equal(await enc(), undefined);
+  assert.ok(logs.some((l) => l.includes("1 credential(s) were removed when the page was hidden")), logs.join("\n"));
+  auth.chosen = 1; // another credential doesn't make up for it
+  await Texcret.authenticate();
+  assert.equal(await enc(), undefined);
+  auth.chosen = 0;
+  await Texcret.authenticate();
+  assert.deepEqual(Texcret.parseV3(await enc()).recipients.map((r) => r.type), [2, 2, 1]);
+  document.hide();
+  document.show();
+  Texcret.cleanSecrets(); // forgetting is explicit
+  await Texcret.loadPassword(await Texcret.genPassphrase());
+  assert.ok(await enc());
+});
+
+test("keys that arrive while the page is hidden are discarded; a short hide by the dialog is fine", async () => {
+  const document = pageDoc();
+  const auth = fakeAuthenticator([{ id: "a", prf: true }]);
+  const { Texcret } = load(auth, { document, setTimeout });
+  const real = auth.navigator.credentials.get;
+  auth.navigator.credentials.get = async (o) => { document.hide(); setTimeout(document.show, 100); return real(o); };
+  await Texcret.authenticate();
+  assert.equal(Texcret._prfKeys.length, 1);
+  Texcret.cleanSecrets();
+  auth.navigator.credentials.get = async (o) => { document.hide(); return real(o); };
+  await Texcret.authenticate(() => assert.fail("loaded"));
+  assert.equal(Texcret._prfKeys.length, 0);
+  assert.equal(Texcret._dropped.size, 1);
+});
+
+test("two credentials load together even where the dialog hides the page", async () => {
+  const document = pageDoc();
+  const auth = fakeAuthenticator([{ id: "a", prf: true }, { id: "b", prf: true }]);
+  const real = auth.navigator.credentials.get;
+  auth.navigator.credentials.get = async (o) => {
+    document.hide();
+    setTimeout(document.show, 100);
+    return real(o);
+  };
+  const { Texcret } = load(auth, { document, setTimeout });
+  await Texcret.authenticate();
+  auth.chosen = 1;
+  await Texcret.authenticate();
+  assert.equal(Texcret._prfKeys.length, 2);
+  assert.equal(Texcret.parseV3(await Texcret.encrypt(Texcret.enc.encode("x"), "---")).recipients.length, 2);
+  auth.navigator.credentials.get = async (o) => { document.hide(); return real(o); }; // and never comes back
+  await Texcret.authenticate();
+  assert.equal(Texcret._prfKeys.length, 0);
+  assert.equal(Texcret._dropped.size, 2);
+});
+
+test("a hide while keys are being added leaves none and keeps the refusal", async () => {
+  const document = pageDoc();
+  const auth = fakeAuthenticator([{ id: "a", prf: true }]);
+  const { Texcret } = load(auth, { document, setTimeout });
+  await Texcret.loadPassword(await Texcret.genPassphrase());
+  const add = Texcret._addPrfKey;
+  Texcret._addPrfKey = async function (...a) { await add.apply(this, a); if (a[1] === 1) document.hide(); };
+  await Texcret.authenticate(null, { epochs: [5] });
+  assert.equal(Texcret._prfKeys.length, 0);
+  document.show();
+  assert.equal(await Texcret.encrypt(Texcret.enc.encode("x"), "---"), undefined);
+});
+
+test("a cancelled sign-in after registering still excludes the new credential next time", async () => {
+  const auth = fakeAuthenticator([]);
+  const { Texcret } = load(auth);
+  const real = auth.navigator.credentials.get;
+  auth.navigator.credentials.get = async () => { throw new Error("cancelled"); };
+  await Texcret.registerPrfCredential();
+  auth.navigator.credentials.get = real;
+  await Texcret.registerPrfCredential();
+  const creates = auth.calls.filter(([c]) => c === "create").map(([, o]) => o.excludeCredentials.length);
+  assert.deepEqual(creates, [0, 1]);
+});
+
+test("hiding also forgets document keys", async () => {
+  const v = vectorsV3.vectors.find((x) => x.id === "doc-prf");
+  const document = pageDoc();
+  const { Texcret } = loadTexcret({ globals: { document } });
+  await useCredentials(Texcret, v.credentials.filter((c) => c.type === "prf"));
+  await Texcret.decrypt(b64ToU8(v.header_b64));
+  assert.equal(Texcret._docs.size, 1);
+  document.hide();
+  assert.equal(await Texcret.decrypt(b64ToU8(v.blocks[0].blob_b64)), undefined);
+});
+
+test("registering twice never reuses the user ID, and excludes credentials already seen", async () => {
+  const auth = fakeAuthenticator([{ id: "legacy", prf: false, blob: new Uint8Array(32) }]);
+  const { Texcret } = load(auth);
+  await Texcret.authenticate(); // a largeBlob-era credential must not be excluded: that is who migrates
+  await Texcret.registerPrfCredential();
+  await Texcret.registerPrfCredential();
+  const [a, b] = auth.calls.filter(([c]) => c === "create").map(([, o]) => o);
+  assert.notDeepEqual(Buffer.from(a.user.id), Buffer.from(b.user.id));
+  assert.equal(a.excludeCredentials.length, 0);
+  assert.equal(b.excludeCredentials.length, 1);
+});
+
+test("junk epochs for other credentials don't crowd out the real one", async () => {
+  const auth = fakeAuthenticator([{ id: "a", prf: true }]);
+  const w = load(auth).Texcret;
+  w.epoch = 99;
+  await w.authenticate();
+  const real = w.b64(await w.encrypt(w.enc.encode("real"), "---"));
+  const h = loadTexcret().Texcret;
+  for (let e = 10; e < 40; e++) await h._addPrfKey(h.randBytes(8), e, h.randBytes(32));
+  h._writeCredentials = h._credentials;
+  const junk = h.b64(await h.encrypt(h.enc.encode("junk"), "---"));
+  auth.calls.length = 0;
+  const { Texcret } = load(auth);
+  const nodes = [junk, real].map((t) => ({ nodeValue: t, parentElement: { style: {} } }));
+  await Texcret.decretex(nodes);
+  assert.equal(nodes[1].nodeValue, "real");
+  assert.equal(gets(auth).length, 2, "the current epoch, then 99");
+});
+
+test("decretex after the page was hidden asks again instead of failing", async () => {
+  const document = pageDoc();
+  const auth = fakeAuthenticator([{ id: "a", prf: true }]);
+  const { Texcret } = load(auth, { document, setTimeout });
+  await Texcret.authenticate();
+  const out = Texcret.b64(await Texcret.encrypt(Texcret.enc.encode("again"), "---"));
+  await Texcret.loadPassword("some loaded password");
+  document.hide();
+  document.show();
+  const node = { nodeValue: out, parentElement: { style: {} } };
+  await Texcret.decretex([node]);
+  assert.equal(node.nodeValue, "again");
+});
+
+test("bad epochs are refused, never truncated", async () => {
+  for (const epoch of [2 ** 32, -1, 1.5, "1", NaN]) {
+    const auth = fakeAuthenticator([{ id: "a", prf: true }]);
+    const { Texcret } = load(auth);
+    Texcret.epoch = epoch;
+    await Texcret.authenticate();
+    assert.equal(Texcret._prfKeys.length, 0);
+    await assert.rejects(Texcret._addPrfKey(new Uint8Array(8), epoch, new Uint8Array(32)), /Bad epoch/);
+  }
+});
+
+test("exact epochs leave the current one out; passwordsOnly leaves PRF keys out", async () => {
+  const auth = fakeAuthenticator([{ id: "a", prf: true }]);
+  const { Texcret } = load(auth);
+  await Texcret.authenticate(null, { epochs: [7], exact: true });
+  assert.deepEqual(Texcret._prfKeys.map((k) => k.epoch), [7]);
+  await Texcret.loadPassword(await Texcret.genPassphrase());
+  const out = await Texcret.encrypt(Texcret.enc.encode("x"), "---", { passwordsOnly: true });
+  assert.deepEqual(Texcret.parseV3(out).recipients.map((r) => r.type), [1]);
+});
+
+test("a cancelled dialog doesn't tell the user to register", async () => {
+  const auth = fakeAuthenticator([]);
+  const { Texcret, logs } = load(auth);
+  await Texcret.authenticate();
+  assert.ok(logs.some((l) => l.includes("Authentication failed")));
+  assert.ok(!logs.some((l) => l.includes("Register one first")));
+});
+
+test("cancelling a later touch keeps the epochs already read", async () => {
+  const auth = fakeAuthenticator([{ id: "a", prf: true }]);
+  const real = auth.navigator.credentials.get;
+  let n = 0;
+  auth.navigator.credentials.get = async (o) => { if (++n === 3) throw new Error("cancelled"); return real(o); };
+  const { Texcret, logs } = load(auth);
+  await Texcret.authenticate(null, { epochs: [2, 3] });
+  assert.deepEqual(Texcret._prfKeys.map((k) => k.epoch), [1, 2]);
+  assert.ok(logs.some((l) => l.includes("cancelled")));
+});
+
+// ---- wrong PRF results ----
+
+test("a malformed PRF result is refused", async () => {
+  const auth = fakeAuthenticator([{ id: "key", prf: true }], { mangle: () => ({ first: new ArrayBuffer(16) }) });
+  const { Texcret, logs } = load(auth);
+  await Texcret.authenticate(() => assert.fail("loaded"));
+  assert.equal(Texcret._prfKeys.length, 0);
+  assert.ok(logs.some((l) => l.includes("malformed PRF key")));
+});
+
+test("a result without user verification is refused (it is another PRF)", async () => {
+  const { Texcret, logs } = load(fakeAuthenticator([{ id: "a", prf: true }], { uv: false }));
+  await Texcret.authenticate();
+  assert.equal(Texcret._prfKeys.length, 0);
+  assert.ok(logs.some((l) => l.includes("did not verify you")));
+});
+
+test("same credential, wrong key is told apart from another credential", async () => {
+  const auth = fakeAuthenticator([{ id: "a", prf: true }, { id: "b", prf: true }]);
+  const w = load(auth).Texcret;
+  await w.authenticate();
+  const out = await w.encrypt(w.enc.encode("x"), "---");
+  const hash = w._prfKeys[0].credHash;
+  const wrong = loadTexcret();
+  await wrong.Texcret._addPrfKey(hash, 1, new Uint8Array(32).fill(9));
+  assert.equal(await wrong.Texcret.decrypt(out), undefined);
+  assert.ok(wrong.logs.some((l) => l.includes("encrypted for the credential you used")));
+  auth.chosen = 1;
+  const other = load(auth);
+  await other.Texcret.authenticate();
+  assert.equal(await other.Texcret.decrypt(out), undefined);
+  assert.ok(!other.logs.some((l) => l.includes("encrypted for the credential you used")));
+});
+
+// ---- browsers that hash the salt twice (Safari 26.4 and Orion on macOS, for security keys) ----
+
+async function encryptedBy(auth) {
+  const w = load(auth).Texcret;
+  await w.authenticate();
+  return w.encrypt(w.enc.encode("payload"), "---");
+}
+async function openedBy(auth, out) {
+  const { Texcret, logs } = load(auth);
+  await Texcret.authenticate();
+  const res = await Texcret.decrypt(out);
+  return { text: res && Texcret.dec.decode(res.buffer), logs };
+}
+
+test("what a double-hashing browser encrypts opens in a correct one, and in itself once it is fixed", async () => {
+  const bad = await encryptedBy(fakeAuthenticator([{ id: "a", prf: true }], { twice: true }));
+  assert.equal((await openedBy(fakeAuthenticator([{ id: "a", prf: true }]), bad)).text, "payload");
+  assert.equal((await openedBy(fakeAuthenticator([{ id: "a", prf: true }], { twice: true }), bad)).text, "payload");
+  assert.equal((await openedBy(fakeAuthenticator([{ id: "b", prf: true }]), bad)).text, undefined);
+});
+
+test("the twice-hashed key only reads: a correct browser never writes with it", async () => {
+  const auth = fakeAuthenticator([{ id: "a", prf: true }]);
+  const { Texcret } = load(auth);
+  await Texcret.authenticate();
+  assert.equal(Texcret._prfAltKeys.length, 1);
+  const out = await Texcret.encrypt(Texcret.enc.encode("x"), "---");
+  assert.equal(Texcret.parseV3(out).recipients.length, 1);
+  const reader = loadTexcret().Texcret;
+  await reader._addPrfKey(sha("a").slice(0, 8), 1, auth.kek("a", 1));
+  assert.ok(await reader.decrypt(out), "encrypted with the correct key");
+  Texcret.cleanSecrets();
+  assert.equal(Texcret._prfAltKeys.length, 0);
+});
+
+test("a double-hashing browser can't open what a correct one wrote, and says why", async () => {
+  const good = await encryptedBy(fakeAuthenticator([{ id: "a", prf: true }]));
+  const { text: t, logs } = await openedBy(fakeAuthenticator([{ id: "a", prf: true }], { twice: true }), good);
+  assert.equal(t, undefined);
+  assert.ok(logs.some((l) => l.includes("encrypted for the credential you used")));
+});
+
+test("hiding the page drops the twice-hashed keys too, raw copies zeroed", async () => {
+  const document = pageDoc();
+  const { Texcret } = load(fakeAuthenticator([{ id: "a", prf: true }]), { document, setTimeout });
+  await Texcret.authenticate(null, { keepRaw: true });
+  const raw = Texcret._prfAltKeys[0].raw;
+  assert.ok(raw.some((b) => b));
+  document.hide();
+  assert.equal(Texcret._prfAltKeys.length, 0);
+  assert.ok(raw.every((b) => b === 0));
+});

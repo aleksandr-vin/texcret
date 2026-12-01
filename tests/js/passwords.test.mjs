@@ -85,7 +85,7 @@ test("decrypting old content never checks strength", async () => {
   const v = vectorsV3.vectors.find((x) => x.id === "sealed-password"); // "correct horse battery"
   const { Texcret } = loadTexcret();
   Texcret.passwordStrength = () => assert.fail("strength checked on decrypt");
-  useCredentials(Texcret, v.credentials);
+  await useCredentials(Texcret, v.credentials);
   assert.ok(await Texcret.decrypt(b64ToU8(v.blob_b64)));
 });
 
@@ -126,7 +126,7 @@ test("encrypt writes Argon2id with the default parameters (64 MiB, 3 passes, 1 l
 
 test("secrets-only encryption needs no vendored code at all", async () => {
   const { Texcret } = loadTexcret({ withVendor: false });
-  Texcret._secretsB64.push(Texcret.b64(Texcret.randBytes(32)));
+  await Texcret._addPrfKey(Texcret.randBytes(8), 1, Texcret.randBytes(32));
   const out = await Texcret.encrypt(Texcret.enc.encode("x"), "---");
   assert.ok(out);
   assert.equal(Texcret.dec.decode((await Texcret.decrypt(out)).buffer), "x");
@@ -182,7 +182,7 @@ test("a password texcret opens offline after the page loaded", async () => {
   await tick(); // the preload
   offline = true;
   const v = vectorsV3.vectors.find((x) => x.id === "sealed-argon2-password");
-  useCredentials(Texcret, v.credentials);
+  await useCredentials(Texcret, v.credentials);
   assert.ok(await Texcret.decrypt(b64ToU8(v.blob_b64)));
 });
 
@@ -244,7 +244,7 @@ test("a recipient whose KDF can't run doesn't stop the others", async () => {
 test("an Argon2id texcret that can't be tried says why (not 'no key')", async () => {
   const v = vectorsV3.vectors.find((x) => x.id === "sealed-argon2-password");
   const { Texcret, logs } = loadTexcret({ withVendor: false });
-  useCredentials(Texcret, v.credentials);
+  await useCredentials(Texcret, v.credentials);
   assert.equal(await Texcret.decrypt(b64ToU8(v.blob_b64)), undefined);
   assert.ok(logs.some((l) => /could not be tried: .*argon2\.umd\.min\.js is not loaded/.test(l)), logs.join("\n"));
 });
@@ -275,7 +275,7 @@ test("duplicates become one recipient; empty passwords are refused", async () =>
 
 test("clearPasswords unblocks encryption and keeps the secrets", async () => {
   const { Texcret } = loadTexcret();
-  Texcret._secretsB64.push(Texcret.b64(Texcret.randBytes(32)));
+  await Texcret._addPrfKey(Texcret.randBytes(8), 1, Texcret.randBytes(32));
   await Texcret.loadPassword("password123");
   assert.equal(await Texcret.encrypt(Texcret.enc.encode("x"), "---"), undefined);
   Texcret.clearPasswords();

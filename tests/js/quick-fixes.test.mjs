@@ -62,34 +62,6 @@ test("cleanSecrets clears passwords too (even with no secrets loaded)", () => {
   assert.deepEqual(Texcret._passwords, []);
 });
 
-test("WebAuthn calls require user verification", async () => {
-  const calls = [];
-  const navigator = {
-    credentials: {
-      async create(opts) {
-        calls.push(["create", opts.publicKey.authenticatorSelection.userVerification]);
-        return { rawId: new Uint8Array(16).buffer, getClientExtensionResults: () => ({ largeBlob: { supported: true } }) };
-      },
-      async get(opts) {
-        calls.push(["get", opts.publicKey.userVerification]);
-        return {
-          getClientExtensionResults: () => ({ largeBlob: { written: true, blob: new Uint8Array(32).buffer } }),
-        };
-      },
-    },
-  };
-  const { Texcret } = loadTexcret({ globals: { navigator, location: { hostname: "example.com" } } });
-  Texcret.setRPName("test");
-  Texcret.setUser("u", "U");
-  await Texcret.registerNewCredentialAndLoadSecret();
-  await Texcret.authenticateAndLoadSecret();
-  assert.deepEqual(calls, [
-    ["create", "required"],
-    ["get", "required"],
-    ["get", "required"],
-  ]);
-});
-
 test("password minimum message says 'at least 8'", async () => {
   const { Texcret } = loadTexcret();
   let msg;

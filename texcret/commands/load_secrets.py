@@ -14,6 +14,7 @@ import typer
 from rich import print
 from rich.progress import track
 
+from texcret import prf
 from texcret.utils import ensure_state, save_state
 
 
@@ -108,6 +109,7 @@ def platform_read_secret(
     port: int,
     timeout: timedelta,
     bridge_base_url: str,
+    epochs: t.Sequence[int] = (prf.DEFAULT_EPOCH,),
 ) -> bytes:
     """
     Opens a bridge page on the {bridge_base_url}/bridge.html where user can load all required secrets and send them back to cli.
@@ -115,7 +117,7 @@ def platform_read_secret(
 
     def run(base, token, lh, box):
         # Serve the HTML at /platform.html, then navigate with proper query
-        url = f"{base}/bridge.html?token={token}&lh={lh}"
+        url = f"{base}/bridge.html?token={token}&lh={lh}&epochs={','.join(map(str, epochs))}"
         webbrowser.open(url)
         # Wait until secret arrives (simple polling)
         for _ in track(
@@ -142,12 +144,16 @@ def load_secrets(
     timeout: float = typer.Option(
         3.0, help="Timeout (in minutes) for passkey bridge to respond back"
     ),
+    epoch: t.List[int] = typer.Option([prf.DEFAULT_EPOCH], min=0, max=2**32 - 1, help="Epoch(s) to load PRF keys for"),
 ):
     """Load secrets through the bridge interface."""
+    epoch = list(dict.fromkeys(epoch))
+    if len(epoch) > prf.MAX_EPOCHS:
+        raise typer.BadParameter(f"at most {prf.MAX_EPOCHS} epochs at once")
     bridge_base_url = origin + bridge_base_path
     timeout = timedelta(minutes=timeout)
     sec = platform_read_secret(
-        cert, key, origin, port, timeout=timeout, bridge_base_url=bridge_base_url
+        cert, key, origin, port, timeout=timeout, bridge_base_url=bridge_base_url, epochs=epoch
     )
     print(f"[green]✅ secrets loaded ({len(sec)} bytes).[/green]")
     st = ensure_state(origin)

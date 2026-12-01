@@ -32,6 +32,18 @@ def fast_argon2(monkeypatch):
     monkeypatch.setattr(v3, "password_kdf", v3.Argon2id(memory_kib=1024, iterations=1, parallelism=1))
 
 
+def secrets_of(creds):
+    """largeBlob secrets and PRF keys from a vector's `credentials` / `use`."""
+    import base64
+
+    from texcret import v3
+
+    d = base64.b64decode
+    return [d(c["secret_b64"]) for c in creds if c["type"] == "secret"] + [
+        v3.PrfKey(d(c["cred_hash_b64"]), c["epoch"], d(c["key_b64"])) for c in creds if c["type"] == "prf"
+    ]
+
+
 def kdf_of(v):
     """The password KDF a vector was written with (tests/vectors/v3.json `password_kdf`)."""
     from texcret import v3

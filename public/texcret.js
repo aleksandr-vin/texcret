@@ -7,7 +7,7 @@
 "use strict";
 
 window.Texcret = {
-  VERSION: "0.3.0",
+  VERSION: "0.4.0",
   MAGIC2: new Uint8Array([0x59, 0x4b, 0x4c, 0x42, 0x32, 0x00]), // "YKLB2\0", legacy (read-only)
   MAGIC3: new Uint8Array([0x54, 0x58, 0x43, 0x33, 0x00, 0x00]), // "TXC3\0\0", see FORMAT.md
 
@@ -32,7 +32,15 @@ window.Texcret = {
   hex(u8) { return Array.from(u8, (b) => b.toString(16).padStart(2, "0")).join(""); },
   randBytes(n) { const a = new Uint8Array(n); crypto.getRandomValues(a); return a; },
 
-  _secretsB64: [], // loaded from largeBlob on authenticate
+  _secretsB64: [], // legacy largeBlob secrets, loaded on authenticate; decrypt only
+  _prfKeys: [], // epoch keys, loaded on authenticate: { credHash, epoch, key (HKDF CryptoKey), raw? }
+  _prfAltKeys: [], // the same epochs' twice-hashed keys (see twiceHashed): only for decrypting
+  epoch: 1, // the epoch encrypt() uses
+  MAX_EPOCHS: 8, // at most this many epochs per page (one per touch)
+  _dropped: new Set(), // credential hashes whose keys were removed when the page was hidden
+  _prfIds: new Map(), // credential hash -> raw id, of PRF credentials seen on this page
+  _dialogs: 0, // our own WebAuthn dialogs that are open
+  _busy: 0, // decretex() is using document keys
   _passwords: [], // loaded by loadPassword() call
   _docs: new Map(), // unlocked v3 document headers: docId hex -> { key, blockIds, header }
 
@@ -209,100 +217,248 @@ window.Texcret = {
     this.user = { id: this.randBytes(16), name, displayName };
   },
 
+  _loaded() { return this._secretsB64.length + this._prfKeys.length + this._passwords.length; },
+
+  // "n secret(s) loaded ..." for the pages
+  loadedText() {
+    const n = this._loaded();
+    return n ? `${n} secret(s) loaded: ${this._prfKeys.length} PRF, ${this._secretsB64.length} largeBlob (read-only), `
+      + `${this._passwords.length} password(s)` : "(secret not loaded)";
+  },
+
+  // PRF keys don't outlive the page being in front (called on visibilitychange / pagehide).
+  // encrypt() then refuses until they are back (or forgotten): it would leave their owners out.
+  // Some platforms hide the page behind our own passkey dialog: that waits until the dialog is done.
+  _onHidden() { if (this._dialogs === 0) this.dropPrfKeys(); },
+
+  // Runs fn with a WebAuthn dialog; if the page isn't in front soon after, everything is dropped.
+  async _dialog(fn) {
+    this._dialogs++;
+    try {
+      return await fn();
+    } finally {
+      const inFront = await this._untilVisible();
+      this._dialogs--;
+      if (!inFront && this._dialogs === 0) this.dropPrfKeys();
+    }
+  },
+
+  dropPrfKeys() {
+    if (!this._busy) this._docs = new Map();
+    if (this._prfKeys.length === 0) return;
+    for (const k of this._prfKeys) this._dropped.add(this.hex(k.credHash));
+    this._forgetPrfKeys();
+    this.log("🔐 PRF keys removed (the page was hidden). Authenticate again to go on.");
+  },
+
+  _forgetPrfKeys() {
+    for (const k of [...this._prfKeys, ...this._prfAltKeys]) if (k.raw) k.raw.fill(0);
+    this._prfKeys = [];
+    this._prfAltKeys = [];
+  },
+
   cleanSecrets() {
-    if (this._secretsB64.length > 0 || this._passwords.length > 0 || this._docs.size > 0) {
+    this._dropped.clear();
+    if (this._loaded() > 0 || this._docs.size > 0) {
       this._secretsB64 = [];
+      this._forgetPrfKeys();
       this._passwords = [];
       this._docs = new Map();
       this.log("🔐 Secrets removed.");
     }
   },
 
-  // ---- Registration: create credential AND write largeBlob (32-byte secret)
-  async registerNewCredentialAndLoadSecret(onSecretLoaded) {
-    if (!this.rp) {
-      this.log("❌ Registration impossible, set RP first.");
-    }
-    if (!this.user) {
-      this.log("❌ Registration impossible, set user first.");
-    }
-    const cred = await navigator.credentials.create({
-      publicKey: {
-        challenge: this.randBytes(32),
-        rp: this.rp,
-        user: this.user,
-        pubKeyCredParams: [{ type: "public-key", alg: -7 }], // ES256
-        authenticatorSelection: {
-          // authenticatorAttachment: "platform",
-          residentKey: "preferred",
-          userVerification: "required",
-        },
-        timeout: 60000,
-        attestation: "none",
-        extensions: { largeBlob: { support: "required" } },
-      }
-    });
+  // ---- WebAuthn PRF (#5): KEK_N = PRF(credential, SHA-256("texcret/epoch/" || N))
+  _checkEpoch(epoch) {
+    if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffffffff) throw new Error(`Bad epoch ${epoch}`);
+  },
 
-    const credentialIdB64 = this.b64(cred.rawId);
-    // localStorage.setItem('credIdB64', credentialIdB64);
-    this.log("✅ Registered credential.");
-    this.dlog("credential ID:", credentialIdB64);
+  async epochSalt(epoch) {
+    this._checkEpoch(epoch);
+    return new Uint8Array(await crypto.subtle.digest("SHA-256", this.enc.encode(`texcret/epoch/${epoch}`)));
+  },
 
-    if (!cred.getClientExtensionResults().largeBlob) {
-      this.log("❌ Large blob not supported by the user agent.");
+  // For security keys, Safari 26.4 and Orion on macOS apply the WebAuthn PRF prefix and hash twice. Asking
+  // a correct browser for this salt gives the key they got, so what they encrypted opens everywhere.
+  async twiceHashed(salt) {
+    return new Uint8Array(await crypto.subtle.digest("SHA-256", this.concat(this.enc.encode("WebAuthn PRF\0"), salt)));
+  },
+
+  async _addPrfKey(credHash, epoch, raw, keepRaw = false, alt = null) {
+    this._checkEpoch(epoch);
+    const id = this.hex(credHash);
+    const key = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey"]);
+    const altKey = alt && await crypto.subtle.importKey("raw", alt, "HKDF", false, ["deriveKey"]);
+    if (epoch === this.epoch) this._dropped.delete(id);
+    const others = (k) => this.hex(k.credHash) !== id || k.epoch !== epoch;
+    const entry = (k, r) => ({ credHash, epoch, key: k, ...(keepRaw ? { raw: r.slice() } : {}) });
+    this._prfKeys = [...this._prfKeys.filter(others), entry(key, raw)];
+    this._prfAltKeys = [...this._prfAltKeys.filter(others), ...(alt ? [entry(altKey, alt)] : [])];
+    raw.fill(0);
+    if (alt) alt.fill(0);
+  },
+
+  // Epochs of the PRF recipients in a list of texcrets (base64 or bytes), as epoch -> hashes of the
+  // credentials that use it; anything unreadable is skipped.
+  epochsIn(texcrets) {
+    const out = new Map();
+    for (const t of texcrets) {
+      try {
+        const obj = this.parseV3(typeof t === "string" ? new Uint8Array(this.ubuf(t)) : t);
+        for (const r of obj.recipients || []) {
+          if (!r.supported || r.type !== this.V3.R_PRF) continue;
+          if (!out.has(r.epoch)) out.set(r.epoch, new Set());
+          out.get(r.epoch).add(this.hex(r.credHash));
+        }
+      } catch (_) { /* not a v3 object */ }
+    }
+    return out;
+  },
+
+  // Create a credential with PRF and load its key for the current epoch.
+  async registerPrfCredential(onLoaded, { keepRaw = false, epochs = [], exact = false } = {}) {
+    if (!this.rp || !this.user) {
+      this.log("❌ Registration impossible, set RP and user first.");
       return;
-    } else {
-      this.log("✅ Large blob is supported by the user agent.");
     }
-
     try {
-      const secret = this.randBytes(32); // store this in largeBlob
-      const assertion = await navigator.credentials.get({
+      const cred = await this._dialog(() => navigator.credentials.create({
         publicKey: {
           challenge: this.randBytes(32),
-          // allowCredentials: [{ type: "public-key", id: this.ubuf(credentialIdB64) }],
-          userVerification: "required",
+          rp: this.rp,
+          // Always a new user ID: registering again with the same one would replace the credential,
+          // and with it the key to everything encrypted so far.
+          user: { ...this.user, id: this.randBytes(16) },
+          excludeCredentials: [...this._prfIds.values()].map((id) => ({ type: "public-key", id })),
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+          authenticatorSelection: {
+            residentKey: "required",
+            requireResidentKey: true,
+            userVerification: "required",
+          },
           timeout: 60000,
-          extensions: { largeBlob: { write: new Uint8Array(secret) } },
+          attestation: "none",
+          extensions: { prf: {} },
         }
-      });
-
-      if (assertion.getClientExtensionResults().largeBlob.written) {
-        // demo-only: keep plaintext copy in memory
-        this._secretsB64.push(this.b64(secret.buffer));
-        onSecretLoaded && onSecretLoaded();
-        this.log("🔐 Secret (32B) written to largeBlob.");
-      } else {
-        this.log("❌ The large blob could not be written");
+      }));
+      const prf = cred.getClientExtensionResults().prf;
+      if (!prf || !prf.enabled) {
+        this.log("❌ This authenticator or browser doesn't support WebAuthn PRF. The new credential can't be used; "
+          + "delete it from the authenticator and try another one.");
+        return;
       }
+      const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", cred.rawId)).slice(0, 8);
+      this._prfIds.set(this.hex(hash), cred.rawId);
+      this.log("✅ Registered a PRF credential. Register a second authenticator too, or add a strong password: "
+        + "losing all of them loses the content.");
+      await this.authenticate(onLoaded, {
+        keepRaw, epochs, exact, legacy: false, allowCredentials: [{ type: "public-key", id: cred.rawId }],
+      });
     } catch (e) {
-      this.log("❌ Secret store failed:", e.message); console.error(e);
+      this.log(e.name === "InvalidStateError"
+        ? "❌ This authenticator already has a PRF credential for this page; use Authenticate, or another authenticator."
+        : "❌ Registration failed: " + e.message);
+      console.error(e);
     }
   },
 
-  // ---- Authentication: get assertion AND read largeBlob back
-  async authenticateAndLoadSecret(onSecretLoaded) {
-    const publicKey = {
-      challenge: this.randBytes(32),
-      // allowCredentials: [{ type: "public-key", id: this.ubuf(credentialIdB64) }],
-      userVerification: "required",
-      timeout: 60000,
-      extensions: { largeBlob: { read: true } },
-    };
-
+  /* ---- Authentication: PRF keys for the current epoch and the given ones, and a legacy largeBlob
+   * secret if the chosen credential has one. One touch per epoch.
+   * `epochs`: numbers, or a Map from epochsIn(): after the first touch the credential is known, and
+   * epochs the page doesn't use with it are not asked for. `exact`: only `epochs`. */
+  async authenticate(onLoaded, { epochs = [], exact = false, keepRaw = false, legacy = true, allowCredentials } = {}) {
+    const users = epochs instanceof Map ? epochs : new Map([...epochs].map((e) => [e, null]));
+    let todo = [...new Set([...(exact && users.size ? [] : [this.epoch]), ...users.keys()])];
+    const got = []; // added at the end: the page may be hidden while the dialogs are open
+    let blob = null, failed = false, credHash;
     try {
-      const assertion = await navigator.credentials.get({ publicKey });
-      const clientExt = assertion.getClientExtensionResults();
-      if (clientExt && clientExt.largeBlob && clientExt.largeBlob.blob) {
-        this._secretsB64.push(this.b64(clientExt.largeBlob.blob)); // ArrayBuffer -> b64
-        onSecretLoaded && onSecretLoaded();
-        this.log("✅ Authenticated. Read secret from largeBlob (" + clientExt.largeBlob.blob.byteLength + " bytes).");
-      } else {
-        this.log("⚠️ Auth OK but largeBlob read not returned (not supported or not present).");
+      while (todo.length) {
+        const [epoch] = todo.splice(0, 1);
+        const salt = await this.epochSalt(epoch);
+        const salts = { first: salt, second: await this.twiceHashed(salt) };
+        const publicKey = {
+          challenge: this.randBytes(32),
+          userVerification: "required",
+          timeout: 60000,
+          extensions: { prf: { eval: salts } },
+        };
+        if (allowCredentials) publicKey.allowCredentials = allowCredentials;
+        if (legacy && !credHash) publicKey.extensions.largeBlob = { read: true };
+        const assertion = await this._dialog(() => navigator.credentials.get({ publicKey }));
+        const ext = assertion.getClientExtensionResults() || {};
+        if (ext.largeBlob && ext.largeBlob.blob) blob = ext.largeBlob.blob;
+        const results = ext.prf && ext.prf.results;
+        if (!results || !results.first) break; // a credential without PRF
+        const problem = this._prfProblem(assertion, results);
+        if (problem) {
+          for (const k of [results.first, results.second]) if (k) new Uint8Array(k).fill(0);
+          throw new Error(problem);
+        }
+        credHash = new Uint8Array(await crypto.subtle.digest("SHA-256", assertion.rawId)).slice(0, 8);
+        const id = this.hex(credHash);
+        this._prfIds.set(id, assertion.rawId);
+        got.push([credHash, epoch, results.first, results.second]);
+        allowCredentials = [{ type: "public-key", id: assertion.rawId }]; // the same one for the other epochs
+        todo = todo.filter((e) => !users.get(e) || users.get(e).has(id));
+        const room = this.MAX_EPOCHS - got.length;
+        if (todo.length > room) {
+          this.log(`⚠️ ${todo.length - room} epoch(s) skipped; at most ${this.MAX_EPOCHS} are read at once.`);
+          todo = todo.slice(0, room);
+        }
       }
     } catch (e) {
+      failed = true;
       this.log("❌ Authentication failed:", e.message); console.error(e);
     }
+    const hidden = () => typeof document !== "undefined" && document.hidden;
+    let inFront = !hidden();
+    for (const [hash, epoch, raw, alt] of got) {
+      const [k, a] = [raw, alt].map((b) => b && new Uint8Array(b));
+      if (inFront) await this._addPrfKey(hash, epoch, k, keepRaw, a);
+      else for (const b of [k, a]) if (b) b.fill(0);
+    }
+    if (got.length && hidden()) { // also when it was hidden while the keys were being added
+      inFront = false;
+      this.dropPrfKeys();
+      this._dropped.add(this.hex(credHash));
+    }
+    if (got.length && !inFront) this.log("🔐 PRF keys discarded (the page is hidden). Authenticate again to go on.");
+    else if (got.length) this.log(`✅ Authenticated. PRF key(s) for epoch ${got.map((g) => g[1]).join(", ")} loaded.`);
+    if (blob && blob.byteLength) {
+      const b64 = this.b64(blob);
+      if (!this._secretsB64.includes(b64)) this._secretsB64.push(b64);
+      this.log("✅ Authenticated. Read a legacy largeBlob secret (" + blob.byteLength + " bytes, decrypt only).");
+    }
+    if ((got.length && inFront) || (blob && blob.byteLength)) onLoaded && onLoaded();
+    else if (!failed && !got.length) this.log("⚠️ No PRF key and no largeBlob secret from that credential. Register one first.");
+  },
+
+  // Why a PRF result must not be used, or null. (A browser that computes a wrong but stable key can't be
+  // detected here; see "Browsers that get security keys wrong" in the README.)
+  _prfProblem(assertion, results) {
+    // Authenticators have a separate PRF without user verification.
+    const data = assertion.response && assertion.response.authenticatorData;
+    if (data && !(new Uint8Array(data)[32] & 0x04)) return "the authenticator did not verify you (PIN or biometrics)";
+    if ([results.first, results.second].some((k) => k && k.byteLength !== 32)) return "the browser returned a malformed PRF key";
+    return null;
+  },
+
+  // Some platforms hide the page while their passkey dialog is open: give it a moment to come back.
+  async _untilVisible(ms = 2000) {
+    if (typeof document === "undefined") return true;
+    for (const end = Date.now() + ms; document.hidden && Date.now() < end;) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return !document.hidden;
+  },
+
+  // Names used before #5, kept for pages that call them.
+  async registerNewCredentialAndLoadSecret(onSecretLoaded) {
+    return this.registerPrfCredential(onSecretLoaded);
+  },
+
+  async authenticateAndLoadSecret(onSecretLoaded) {
+    return this.authenticate(onSecretLoaded);
   },
 
   // ---- Store password
@@ -353,6 +509,13 @@ window.Texcret = {
     const key = await crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
     raw.fill(0);
     return key;
+  },
+
+  async derivePrfWrapKey(hkdfKey, salt) {
+    return crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt, info: this.enc.encode(this.V3.INFO_PRF_WRAP) },
+      hkdfKey, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]
+    );
   },
 
   _passwordWrapKey(password, salt, r) {
@@ -446,13 +609,14 @@ window.Texcret = {
    */
   V3: {
     SEALED: 1, DOC_HEADER: 2, DOC_BLOCK: 3,
-    R_SECRET: 0, R_PASSWORD: 1, KDF_PBKDF2: 1, KDF_ARGON2ID: 2,
+    R_SECRET: 0, R_PASSWORD: 1, R_PRF: 2, KDF_PBKDF2: 1, KDF_ARGON2ID: 2,
     PBKDF2_MAX_ITERATIONS: 10_000_000, // PBKDF2 is read-only: writers use Argon2id
     ARGON2: { memoryKib: 64 * 1024, iterations: 3, parallelism: 1 }, // what encrypt() writes
     // denial-of-service limits (same as texcret/v3.py)
     MAX_RECIPIENTS: 256, MAX_PBKDF2_WORK: 20_000_000,
     ARGON2_MAX_MEMORY_KIB: 256 * 1024, ARGON2_MAX_ITERATIONS: 16, ARGON2_MAX_PARALLELISM: 8,
     MAX_ARGON2_WORK: 32 * 64 * 1024 * 3, // sum of memory KiB x iterations: 32 recipients at the default cost
+    INFO_PRF_WRAP: "texcret/v3/prf-wrap",
     INFO_HEADER_MAC: "texcret/v3/header-mac",
     INFO_BLOCK_KEY: "texcret/v3/block-key",
     NO_KEY: "None of the provided secrets (and password) could unwrap the data key.",
@@ -526,6 +690,11 @@ window.Texcret = {
             r.argon2 = a;
             b = 10;
           } else { out.push(r); continue; } // unknown KDF: skip
+        } else if (type === V.R_PRF) {
+          if (len !== 8 + 4 + 76) throw new Error("Bad PRF recipient length");
+          r.credHash = body.slice(0, 8);
+          r.epoch = u32(body.slice(8, 12));
+          b = 12;
         } else { out.push(r); continue; } // unknown type: skip
         r.salt = body.slice(b, b + 16);
         r.wrapIv = body.slice(b + 16, b + 28);
@@ -568,8 +737,38 @@ window.Texcret = {
     const V = this.V3;
     return [
       ...[...new Set(this._secretsB64)].map((s) => [V.R_SECRET, s]),
+      ...[...this._prfKeys, ...this._prfAltKeys].map((k) => [V.R_PRF, k]),
       ...[...new Set(this._passwords)].map((p) => [V.R_PASSWORD, p]),
     ];
+  },
+
+  // What encrypt() writes for: PRF keys of the current epoch and passwords.
+  _writeCredentials({ passwordsOnly = false } = {}) {
+    const V = this.V3;
+    const all = this._credentials();
+    if (passwordsOnly) return all.filter(([type]) => type === V.R_PASSWORD);
+    this._checkEpoch(this.epoch);
+    if (this._dropped.size) {
+      throw new Error(`the PRF keys of ${this._dropped.size} credential(s) were removed when the page was hidden. `
+        + "Authenticate with them again, or forget everything, so that nobody is left out unnoticed");
+    }
+    if (this._secretsB64.length) {
+      this.log("⚠️ largeBlob secrets are read-only now and will NOT open what is encrypted here. "
+        + "Register a PRF credential.");
+    }
+    const ids = (l) => new Set(l.map((k) => this.hex(k.credHash)));
+    const have = ids(this._prfKeys.filter((k) => k.epoch === this.epoch));
+    if ([...ids(this._prfKeys)].some((id) => !have.has(id))) {
+      this.log(`⚠️ A loaded credential has no key for epoch ${this.epoch} and will NOT open what is encrypted here.`);
+    }
+    return all.filter(([type, c]) => type === V.R_PASSWORD || (type === V.R_PRF && c.epoch === this.epoch && this._prfKeys.includes(c)));
+  },
+
+  _wrapKey(type, cred, salt) {
+    const V = this.V3;
+    if (type === V.R_SECRET) return this.deriveAesKey(this.ubuf(cred), salt);
+    if (type === V.R_PRF) return this.derivePrfWrapKey(cred.key, salt);
+    return this.deriveKeyFromArgon2(cred, salt, V.ARGON2);
   },
 
   // Never write what readers refuse to open: throws before any KDF work.
@@ -591,14 +790,14 @@ window.Texcret = {
     for (const [i, [type, cred]] of creds.entries()) {
       const salt = this.randBytes(16);
       const wrapIv = this.randBytes(12);
-      const wrapKey = type === V.R_SECRET
-        ? await this.deriveAesKey(this.ubuf(cred), salt)
-        : await this.deriveKeyFromArgon2(cred, salt, V.ARGON2);
+      const wrapKey = await this._wrapKey(type, cred, salt);
       const wrapped = new Uint8Array(await crypto.subtle.encrypt(
         { name: "AES-GCM", iv: wrapIv, additionalData: this.wrapAadV3(pfx, context, i, type) }, wrapKey, keyRaw
       ));
       const body = type === V.R_SECRET
         ? this.concat(salt, wrapIv, wrapped)
+        : type === V.R_PRF
+        ? this.concat(cred.credHash, this.be32(cred.epoch), salt, wrapIv, wrapped)
         : this.concat(
           new Uint8Array([V.KDF_ARGON2ID]), this.be32(V.ARGON2.memoryKib), this.be32(V.ARGON2.iterations),
           new Uint8Array([V.ARGON2.parallelism]), salt, wrapIv, wrapped
@@ -613,15 +812,15 @@ window.Texcret = {
   // from being tried; if nothing else opens, that failure is thrown.
   async unwrapKeyV3(recipients, pfx, context) {
     const V = this.V3;
-    let failed = null;
+    let failed = null, sameCredential = false;
     for (const [type, cred] of this._credentials()) {
       for (const [i, r] of recipients.entries()) {
         if (!r.supported || r.type !== type) continue;
         let wrapKey;
         try {
-          wrapKey = type === V.R_SECRET
-            ? await this.deriveAesKey(this.ubuf(cred), r.salt)
-            : await this._passwordWrapKey(cred, r.salt, r);
+          wrapKey = type === V.R_PASSWORD
+            ? await this._passwordWrapKey(cred, r.salt, r)
+            : await this._wrapKey(type, cred, r.salt);
         } catch (e) {
           failed = e;
           continue;
@@ -631,14 +830,22 @@ window.Texcret = {
             { name: "AES-GCM", iv: r.wrapIv, additionalData: this.wrapAadV3(pfx, context, i, type) },
             wrapKey, r.wrappedKey
           ));
-          this.log(type === V.R_SECRET
-            ? "✅ Unwrapped data key with one of your secrets."
-            : "✅ Unwrapped data key with the password.");
+          this.log(type === V.R_PASSWORD
+            ? "✅ Unwrapped data key with the password."
+            : "✅ Unwrapped data key with one of your secrets.");
           return raw;
         } catch (_) {
           this.dlog("🔁 Wrong secret for recipient; keep trying.");
+          if (type === V.R_PRF && r.epoch === cred.epoch && this.hex(r.credHash) === this.hex(cred.credHash)) {
+            sameCredential = true;
+          }
         }
       }
+    }
+    if (sameCredential) {
+      this.log("⚠️ It is encrypted for the credential you used, but the PRF key this browser got for it doesn't open it: "
+        + "either this browser computes a wrong key for security keys (see the README), or it was encrypted with one, "
+        + "or the texcret was modified. Try another browser, or another recipient.");
     }
     if (failed) throw new Error(`A recipient could not be tried: ${failed.message}`);
     return null;
@@ -711,14 +918,19 @@ window.Texcret = {
   },
 
   /* ====== Encrypt flow: always writes a v3 sealed blob ====== */
-  async encrypt(pt, name) {
-    if (this._secretsB64.length == 0 && this._passwords.length == 0) {
+  // passwordsOnly: leave PRF keys out (the bridge page, whose CLI opens it with a password)
+  async encrypt(pt, name, opts = {}) {
+    if (this._loaded() === 0 && this._dropped.size === 0) {
       this.log("❌ No secrets loaded. Will not encrypt anything.");
       return;
     }
     try {
       // strength gate: only when encrypting (decrypting old content never checks)
-      const creds = this._credentials(); // one snapshot: what is checked is what is written
+      const creds = this._writeCredentials(opts); // one snapshot: what is checked is what is written
+      if (creds.length === 0) {
+        this.log(`❌ No PRF key for epoch ${this.epoch} and no password loaded. Will not encrypt anything.`);
+        return;
+      }
       this._checkCredentials(creds);
       const passwords = creds.filter(([type]) => type === this.V3.R_PASSWORD).map(([, p]) => p);
       for (const [i, password] of passwords.entries()) {
@@ -866,16 +1078,23 @@ window.Texcret = {
 
   /* ====== Decrypt text content of all .texcreted elements ====== */
   async decretex(nodes) {
-    if (this._secretsB64.length == 0 && this._passwords.length == 0) {
+    const base64Pattern = this.base64Pattern();
+    const epochs = this.epochsIn(nodes.flatMap((n) => [...(n.nodeValue || "").matchAll(base64Pattern)].map((m) => m[0])));
+    if (this._loaded() === 0) {
       this.log("⏩️ No secrets loaded. Authenticating...");
-      await this.authenticateAndLoadSecret();
-      if (this._secretsB64.length == 0) {
+      await this.authenticate(null, { epochs });
+      if (this._loaded() === 0) {
         this.log("❌ No secrets loaded. Can't decretex.");
         return;
       }
+    } else if (this._prfKeys.length || this._dropped.size) {
+      // keys removed when the page was hidden, or epochs this credential has on the page but not loaded
+      const ids = new Set(this._prfKeys.map((k) => this.hex(k.credHash)));
+      const missing = new Map([...epochs].filter(([e, users]) =>
+        [...users].some((u) => (ids.has(u) && !this._prfKeys.some((k) => k.epoch === e && this.hex(k.credHash) === u))
+          || this._dropped.has(u))));
+      if (missing.size) await this.authenticate(null, { epochs: missing, exact: true, legacy: false });
     }
-
-    const base64Pattern = this.base64Pattern();
 
     const self = this;
     const done = new Map(); // texcret text -> replacement
@@ -945,6 +1164,7 @@ window.Texcret = {
       }
     }
 
+    this._busy++;
     try {
       // Document headers first: they unlock the keys of their blocks.
       for (const node of nodes) {
@@ -962,6 +1182,7 @@ window.Texcret = {
         if (missing) this.log(`⚠️ ${missing} block(s) listed in a document header are missing from the page.`);
       }
     } finally {
+      this._busy--;
       this.cleanSecrets();
     }
   },
@@ -1053,6 +1274,14 @@ window.Texcret = {
     });
   }
 };
+
+// PRF keys stay in memory only while the page is in front.
+(() => {
+  const T = window.Texcret; // magic() deletes window.Texcret
+  if (typeof document === "undefined" || !document.addEventListener) return;
+  document.addEventListener("visibilitychange", () => { if (document.hidden) T._onHidden(); });
+  if (window.addEventListener) window.addEventListener("pagehide", () => T.dropPrfKeys());
+})();
 
 // The page may go offline before a password is entered (README): have Argon2 ready.
 if (window.Texcret.vendorBase) window.Texcret.preload(["argon2"]);

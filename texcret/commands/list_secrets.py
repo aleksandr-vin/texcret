@@ -4,6 +4,7 @@ import typing as t
 import typer
 from rich import print
 
+from texcret import v3
 from texcret.utils import prep_secrets
 
 
@@ -31,6 +32,10 @@ def list_secrets(
     )
 
     for i, secret in enumerate(storage_secrets, start=1):
+        if isinstance(secret, v3.PrfKey):
+            line = f"credential {secret.cred_hash.hex()} epoch {secret.epoch}{' (read-only)' if secret.read_only else ''}"
+            print(str(i), "[PRF]", line, secret.key.hex() if show_secrets else "")
+            continue
         secretB64 = base64.b64encode(secret).decode(encoding="utf-8")
         if show_secrets:
             print(str(i), "[S]", f"{secretB64!r}", secret.hex())

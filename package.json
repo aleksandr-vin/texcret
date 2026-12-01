@@ -5,6 +5,7 @@
   "description": "JS test suite for public/texcret.js (no runtime dependencies)",
   "engines": { "node": ">=22" },
   "scripts": {
+    "test:browser": "node tests/browser/prf.mjs",
     "test": "node --test \"tests/js/**/*.test.mjs\""
   }
 }

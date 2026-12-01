@@ -22,7 +22,7 @@ VERSION = 3
 KIND_SEALED, KIND_DOC_HEADER, KIND_DOC_BLOCK = 0x01, 0x02, 0x03
 KINDS = (KIND_SEALED, KIND_DOC_HEADER, KIND_DOC_BLOCK)
 
-R_SECRET, R_PASSWORD = 0x00, 0x01
+R_SECRET, R_PASSWORD, R_PRF = 0x00, 0x01, 0x02
 KDF_PBKDF2, KDF_ARGON2ID = 0x01, 0x02
 PBKDF2_ITERATIONS = 200_000  # legacy: readers only (and the test-vector generator)
 PBKDF2_MAX_ITERATIONS = 10_000_000
@@ -35,9 +35,11 @@ ARGON2_MAX_PARALLELISM = 8
 MAX_ARGON2_WORK = 32 * 64 * 1024 * 3  # 32 recipients at the default cost; sum of memory KiB x iterations over an object's Argon2id recipients
 
 PREFIX_LEN = len(MAGIC3) + 3
+CRED_HASH_LEN = 8
 ID_LEN, KEY_LEN, IV_LEN, SALT_LEN, TAG_LEN = 16, 32, 12, 16, 32
 WRAPPED_LEN = KEY_LEN + 16
 
+INFO_PRF_WRAP = b"texcret/v3/prf-wrap"
 INFO_HEADER_MAC = b"texcret/v3/header-mac"
 INFO_BLOCK_KEY = b"texcret/v3/block-key"
 
@@ -81,6 +83,21 @@ class Pbkdf2:
     iterations: int = PBKDF2_ITERATIONS
 
 
+@dataclass(frozen=True)
+class PrfKey:
+    """An epoch key: the WebAuthn PRF of one credential for one epoch (see FORMAT.md)."""
+
+    cred_hash: bytes  # first 8 bytes of SHA-256(credential ID), a hint only
+    epoch: int
+    key: bytes = field(repr=False)
+    read_only: bool = False  # the twice-hashed key of FORMAT.md: opens what some browsers wrote, never writes
+
+    def __post_init__(self) -> None:
+        if len(self.cred_hash) != CRED_HASH_LEN or len(self.key) != KEY_LEN or not 0 <= self.epoch < 2**32:
+            raise ValueError("bad PRF epoch key")
+
+
+Secret = t.Union[bytes, PrfKey]  # a largeBlob secret (legacy) or a PRF epoch key
 PasswordKdf = t.Union[Argon2id, Pbkdf2]
 ARGON2_DEFAULT = Argon2id()
 password_kdf: PasswordKdf = ARGON2_DEFAULT  # what writers use when not told otherwise
@@ -157,6 +174,8 @@ class Recipient:
     wrap_iv: bytes = b""
     wrapped_key: bytes = b""
     kdf: t.Optional[PasswordKdf] = None  # password recipients only
+    cred_hash: bytes = b""  # PRF recipients only
+    epoch: t.Optional[int] = None  # PRF recipients only
     supported: bool = False
 
     @property
@@ -195,6 +214,10 @@ def _parse_recipient(r: Reader) -> Recipient:
             rec.kdf.check()
         else:
             return rec  # unknown KDF: skip
+    elif rtype == R_PRF:
+        if length != CRED_HASH_LEN + 4 + SALT_LEN + IV_LEN + WRAPPED_LEN:
+            raise FormatError("bad PRF recipient length")
+        rec.cred_hash, rec.epoch = body.take(CRED_HASH_LEN), body.u32()
     else:
         return rec  # unknown type: skip
     rec.salt, rec.wrap_iv, rec.wrapped_key = body.take(SALT_LEN), body.take(IV_LEN), body.take(WRAPPED_LEN)
@@ -218,11 +241,25 @@ def _wrap_aad(pfx: bytes, context: bytes, index: int, rtype: int) -> bytes:
     return pfx + context + struct.pack(">HB", index, rtype)
 
 
+def _typed_secrets(secrets: t.Iterable[Secret]) -> t.List[t.Tuple[int, Secret]]:
+    """largeBlob secrets, then PRF keys, without duplicates."""
+    uniq = list(dict.fromkeys(secrets))
+    return [(R_SECRET, s) for s in uniq if not isinstance(s, PrfKey)] + [
+        (R_PRF, s) for s in uniq if isinstance(s, PrfKey)
+    ]
+
+
+def _secret_wrap_key(secret: Secret, salt: bytes) -> bytes:
+    if isinstance(secret, PrfKey):
+        return hkdf(secret.key, salt, INFO_PRF_WRAP)
+    return hkdf(secret, salt, PASSKEY_INFO)
+
+
 def wrap_recipients(
     key: bytes,
     pfx: bytes,
     context: bytes,
-    secrets: t.Sequence[bytes],
+    secrets: t.Sequence[Secret],
     passwords: t.Sequence[str],
     rand: Rand,
     kdf: t.Optional[PasswordKdf] = None,
@@ -230,7 +267,7 @@ def wrap_recipients(
     """Wrap `key` for every secret, then every password; return recipCount|records."""
     kdf = kdf or password_kdf
     passwords = list(dict.fromkeys(passwords))
-    creds = [(R_SECRET, s) for s in dict.fromkeys(secrets)] + [(R_PASSWORD, p) for p in passwords]
+    creds = _typed_secrets(secrets) + [(R_PASSWORD, p) for p in passwords]
     if not creds:
         raise ValueError("no secrets or passwords to encrypt for (the result could never be opened)")
     if len(creds) > MAX_RECIPIENTS:
@@ -245,13 +282,16 @@ def wrap_recipients(
         work, limit = kdf.iterations, MAX_PBKDF2_WORK
     if work * len(passwords) > limit:
         raise ValueError(f"too many passwords ({len(passwords)}): at most {limit // work} with these KDF parameters")
+    if any(isinstance(c, PrfKey) and c.read_only for _, c in creds):
+        raise ValueError("a read-only PRF key can't be a recipient")
     out = [struct.pack(">H", len(creds))]
     for i, (rtype, cred) in enumerate(creds):
         salt, wrap_iv = rand(SALT_LEN), rand(IV_LEN)
         aad = _wrap_aad(pfx, context, i, rtype)
-        if rtype == R_SECRET:
-            wrapped = AESGCM(hkdf(cred, salt, PASSKEY_INFO)).encrypt(wrap_iv, key, aad)
-            body = salt + wrap_iv + wrapped
+        if rtype != R_PASSWORD:
+            wrapped = AESGCM(_secret_wrap_key(cred, salt)).encrypt(wrap_iv, key, aad)
+            hint = cred.cred_hash + struct.pack(">I", cred.epoch) if rtype == R_PRF else b""
+            body = hint + salt + wrap_iv + wrapped
         else:
             wrapped = AESGCM(password_wrap_key(cred, salt, kdf)).encrypt(wrap_iv, key, aad)
             body = _kdf_params(kdf) + salt + wrap_iv + wrapped
@@ -263,7 +303,7 @@ def unwrap_key(
     recips: t.Sequence[Recipient],
     pfx: bytes,
     context: bytes,
-    secrets: t.Sequence[bytes],
+    secrets: t.Sequence[Secret],
     passwords: t.Sequence[str],
 ) -> t.Optional[bytes]:
     """The key from the first recipient any secret/password opens (secrets first), else None.
@@ -272,13 +312,13 @@ def unwrap_key(
     if nothing else opens, that failure is raised as KdfError.
     """
     failed: t.Optional[BaseException] = None
-    attempts = [(R_SECRET, s) for s in secrets] + [(R_PASSWORD, p) for p in passwords]
+    attempts = _typed_secrets(secrets) + [(R_PASSWORD, p) for p in passwords]
     for rtype, cred in attempts:
         for i, r in enumerate(recips):
             if not r.supported or r.type != rtype:
                 continue
             try:
-                wk = hkdf(cred, r.salt, PASSKEY_INFO) if rtype == R_SECRET else password_wrap_key(cred, r.salt, r.kdf)
+                wk = password_wrap_key(cred, r.salt, r.kdf) if rtype == R_PASSWORD else _secret_wrap_key(cred, r.salt)
             except (HashingError, MemoryError, UnicodeEncodeError) as e:
                 failed = e
                 continue
@@ -307,7 +347,7 @@ class Sealed:
 def seal(
     plaintext: bytes,
     name: str,
-    secrets: t.Sequence[bytes],
+    secrets: t.Sequence[Secret],
     passwords: t.Sequence[str],
     rand: t.Optional[Rand] = None,
     kdf: t.Optional[PasswordKdf] = None,
@@ -326,7 +366,7 @@ def seal(
     return header + AESGCM(key).encrypt(data_iv, plaintext, header)
 
 
-def open_sealed(s: Sealed, secrets: t.Sequence[bytes], passwords: t.Sequence[str]) -> t.Optional[bytes]:
+def open_sealed(s: Sealed, secrets: t.Sequence[Secret], passwords: t.Sequence[str]) -> t.Optional[bytes]:
     """Plaintext, or None if no credential opens it. Raises FormatError if it was modified."""
     key = unwrap_key(s.recipients, prefix(KIND_SEALED), s.data_iv, secrets, passwords)
     if key is None:
@@ -382,7 +422,7 @@ class Doc:
     @classmethod
     def new(
         cls,
-        secrets: t.Sequence[bytes],
+        secrets: t.Sequence[Secret],
         passwords: t.Sequence[str],
         rand: t.Optional[Rand] = None,
         kdf: t.Optional[PasswordKdf] = None,
@@ -424,7 +464,7 @@ class Doc:
             raise FormatError("document block was modified (authentication failed)") from e
 
 
-def unlock_doc(h: DocHeader, secrets: t.Sequence[bytes], passwords: t.Sequence[str]) -> t.Optional[Doc]:
+def unlock_doc(h: DocHeader, secrets: t.Sequence[Secret], passwords: t.Sequence[str]) -> t.Optional[Doc]:
     """Unwrap and verify a header. None if no credential opens it; FormatError if it was modified."""
     key = unwrap_key(h.recipients, prefix(KIND_DOC_HEADER), h.doc_id, secrets, passwords)
     if key is None:
