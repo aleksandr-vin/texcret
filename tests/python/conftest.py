@@ -41,7 +41,7 @@ def secrets_of(creds):
     d = base64.b64decode
     return [d(c["secret_b64"]) for c in creds if c["type"] == "secret"] + [
         v3.PrfKey(d(c["cred_hash_b64"]), c["epoch"], d(c["key_b64"])) for c in creds if c["type"] == "prf"
-    ]
+    ] + [v3.KemKey(d(c["seed_b64"])) for c in creds if c["type"] == "xwing"]
 
 
 def kdf_of(v):

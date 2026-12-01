@@ -7,7 +7,7 @@
 "use strict";
 
 window.Texcret = {
-  VERSION: "0.4.0",
+  VERSION: "0.5.0",
   MAGIC2: new Uint8Array([0x59, 0x4b, 0x4c, 0x42, 0x32, 0x00]), // "YKLB2\0", legacy (read-only)
   MAGIC3: new Uint8Array([0x54, 0x58, 0x43, 0x33, 0x00, 0x00]), // "TXC3\0\0", see FORMAT.md
 
@@ -35,6 +35,7 @@ window.Texcret = {
   _secretsB64: [], // legacy largeBlob secrets, loaded on authenticate; decrypt only
   _prfKeys: [], // epoch keys, loaded on authenticate: { credHash, epoch, key (HKDF CryptoKey), raw? }
   _prfAltKeys: [], // the same epochs' twice-hashed keys (see twiceHashed): only for decrypting
+  _kemKeys: [], // X-Wing secret keys, derived from PRF: { id (hex), seed, publicKey }; only for decrypting
   epoch: 1, // the epoch encrypt() uses
   MAX_EPOCHS: 8, // at most this many epochs per page (one per touch)
   _dropped: new Set(), // credential hashes whose keys were removed when the page was hidden
@@ -121,7 +122,7 @@ window.Texcret = {
   },
 
   // Fetch vendored code ahead of use, so that it still works after the device goes offline.
-  // Argon2 (29 KB) is preloaded by every page; pages that encrypt also want the rest (1.8 MB).
+  // Argon2 (29 KB) and X-Wing (100 KB) are preloaded by every page; pages that encrypt also want the rest (1.8 MB).
   async preload(names = Object.keys(this.VENDOR)) {
     const results = await Promise.allSettled(names.map((n) => this._vendor(n)));
     for (const r of results) if (r.status === "rejected") this.dlog("⚠️", r.reason.message);
@@ -222,12 +223,14 @@ window.Texcret = {
     this.user = { id: this.randBytes(16), name, displayName };
   },
 
-  _loaded() { return this._secretsB64.length + this._prfKeys.length + this._passwords.length; },
+  _loaded() {
+    return this._secretsB64.length + this._prfKeys.length + this._passwords.length + (this._kemKeys.length ? 1 : 0);
+  },
 
   // "n secret(s) loaded ..." for the pages
   loadedText() {
     const n = this._loaded();
-    return n ? `${n} secret(s) loaded: ${this._prfKeys.length} PRF, ${this._secretsB64.length} largeBlob (read-only), `
+    return n ? `${n} secret(s) loaded: ${this._prfKeys.length} PRF, ${this._kemKeys.length ? 1 : 0} X-Wing, ${this._secretsB64.length} largeBlob (read-only), `
       + `${this._passwords.length} password(s)` : "(secret not loaded)";
   },
 
@@ -250,7 +253,7 @@ window.Texcret = {
 
   dropPrfKeys() {
     if (!this._busy) this._docs = new Map();
-    if (this._prfKeys.length === 0) return;
+    if (this._prfKeys.length + this._kemKeys.length === 0) return;
     for (const k of this._prfKeys) this._dropped.add(this.hex(k.credHash));
     this._forgetPrfKeys();
     this.log("🔐 PRF keys removed (the page was hidden). Authenticate again to go on.");
@@ -260,6 +263,8 @@ window.Texcret = {
     for (const k of [...this._prfKeys, ...this._prfAltKeys]) if (k.raw) k.raw.fill(0);
     this._prfKeys = [];
     this._prfAltKeys = [];
+    for (const k of this._kemKeys) k.seed.fill(0);
+    this._kemKeys = [];
   },
 
   cleanSecrets() {
@@ -320,8 +325,40 @@ window.Texcret = {
     return out;
   },
 
+  // ---- X-Wing public-key recipients (#6): seed = PRF(credential, SHA-256("texcret/kem/v1"))
+  needsKem(texcrets) {
+    return texcrets.some((t) => {
+      try {
+        const obj = this.parseV3(typeof t === "string" ? new Uint8Array(this.ubuf(t)) : t);
+        return (obj.recipients || []).some((r) => r.supported && r.type === this.V3.R_XWING);
+      } catch (_) {
+        return false; // not a v3 object
+      }
+    });
+  },
+
+  async keyId(publicKey) {
+    return new Uint8Array(await crypto.subtle.digest("SHA-256", publicKey)).slice(0, 8);
+  },
+
+  // Takes the seed over (zeroed when forgotten).
+  async _addKemKey(seed) {
+    const xwing = await this._vendor("xwing");
+    const { publicKey } = xwing.keygen(seed);
+    const id = this.hex(await this.keyId(publicKey));
+    this._kemKeys = [...this._kemKeys.filter((k) => k.id !== id), { id, seed, publicKey }];
+    return publicKey;
+  },
+
+  // texcret1pq + base64url(key | first 4 bytes of its SHA-256), for a recipients file.
+  async publicKeyText(publicKey) {
+    const check = new Uint8Array(await crypto.subtle.digest("SHA-256", publicKey)).slice(0, 4);
+    const b64 = this.b64(this.concat(publicKey, check));
+    return "texcret1pq" + b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  },
+
   // Create a credential with PRF and load its key for the current epoch.
-  async registerPrfCredential(onLoaded, { keepRaw = false, epochs = [], exact = false } = {}) {
+  async registerPrfCredential(onLoaded, { keepRaw = false, epochs = [], exact = false, kem = false } = {}) {
     if (!this.rp || !this.user) {
       this.log("❌ Registration impossible, set RP and user first.");
       return;
@@ -356,8 +393,8 @@ window.Texcret = {
       this._prfIds.set(this.hex(hash), cred.rawId);
       this.log("✅ Registered a PRF credential. Register a second authenticator too, or add a strong password: "
         + "losing all of them loses the content.");
-      await this.authenticate(onLoaded, {
-        keepRaw, epochs, exact, legacy: false, allowCredentials: [{ type: "public-key", id: cred.rawId }],
+      return await this.authenticate(onLoaded, {
+        keepRaw, epochs, exact, kem, legacy: false, allowCredentials: [{ type: "public-key", id: cred.rawId }],
       });
     } catch (e) {
       this.log(e.name === "InvalidStateError"
@@ -370,16 +407,21 @@ window.Texcret = {
   /* ---- Authentication: PRF keys for the current epoch and the given ones, and a legacy largeBlob
    * secret if the chosen credential has one. One touch per epoch.
    * `epochs`: numbers, or a Map from epochsIn(): after the first touch the credential is known, and
-   * epochs the page doesn't use with it are not asked for. `exact`: only `epochs`. */
-  async authenticate(onLoaded, { epochs = [], exact = false, keepRaw = false, legacy = true, allowCredentials } = {}) {
+   * epochs the page doesn't use with it are not asked for. `exact`: only `epochs`. `kem`: also the
+   * X-Wing secret key (one more touch). Resolves to the X-Wing public key then. */
+  async authenticate(onLoaded, { epochs = [], exact = false, keepRaw = false, legacy = true, kem = false, allowCredentials } = {}) {
     const users = epochs instanceof Map ? epochs : new Map([...epochs].map((e) => [e, null]));
-    let todo = [...new Set([...(exact && users.size ? [] : [this.epoch]), ...users.keys()])];
+    // "kem" stands for the X-Wing seed
+    let todo = [...new Set([...(exact && (users.size || kem) ? [] : [this.epoch]), ...users.keys()])];
+    if (kem) todo.splice(1, 0, "kem");
     const got = []; // added at the end: the page may be hidden while the dialogs are open
-    let blob = null, failed = false, credHash;
+    let blob = null, failed = false, credHash, kemPublicKey;
     try {
       while (todo.length) {
         const [epoch] = todo.splice(0, 1);
-        const salt = await this.epochSalt(epoch);
+        const salt = epoch === "kem"
+          ? new Uint8Array(await crypto.subtle.digest("SHA-256", this.enc.encode("texcret/kem/v1")))
+          : await this.epochSalt(epoch);
         const salts = { first: salt, second: await this.twiceHashed(salt) };
         const publicKey = {
           challenge: this.randBytes(32),
@@ -404,8 +446,8 @@ window.Texcret = {
         this._prfIds.set(id, assertion.rawId);
         got.push([credHash, epoch, results.first, results.second]);
         allowCredentials = [{ type: "public-key", id: assertion.rawId }]; // the same one for the other epochs
-        todo = todo.filter((e) => !users.get(e) || users.get(e).has(id));
-        const room = this.MAX_EPOCHS - got.length;
+        todo = todo.filter((e) => e === "kem" || !users.get(e) || users.get(e).has(id));
+        const room = this.MAX_EPOCHS + (kem ? 1 : 0) - got.length;
         if (todo.length > room) {
           this.log(`⚠️ ${todo.length - room} epoch(s) skipped; at most ${this.MAX_EPOCHS} are read at once.`);
           todo = todo.slice(0, room);
@@ -419,7 +461,14 @@ window.Texcret = {
     let inFront = !hidden();
     for (const [hash, epoch, raw, alt] of got) {
       const [k, a] = [raw, alt].map((b) => b && new Uint8Array(b));
-      if (inFront) await this._addPrfKey(hash, epoch, k, keepRaw, a);
+      if (inFront && epoch === "kem") {
+        try {
+          if (a) await this._addKemKey(a); // the key a double-hashing browser enrolled
+          kemPublicKey = await this._addKemKey(k);
+        } catch (e) {
+          this.log("❌ X-Wing key not loaded:", e.message);
+        }
+      } else if (inFront) await this._addPrfKey(hash, epoch, k, keepRaw, a);
       else for (const b of [k, a]) if (b) b.fill(0);
     }
     if (got.length && hidden()) { // also when it was hidden while the keys were being added
@@ -428,7 +477,10 @@ window.Texcret = {
       this._dropped.add(this.hex(credHash));
     }
     if (got.length && !inFront) this.log("🔐 PRF keys discarded (the page is hidden). Authenticate again to go on.");
-    else if (got.length) this.log(`✅ Authenticated. PRF key(s) for epoch ${got.map((g) => g[1]).join(", ")} loaded.`);
+    else if (got.length) {
+      const names = got.map((g) => (g[1] === "kem" ? "X-Wing" : `epoch ${g[1]}`)).join(", ");
+      this.log(`✅ Authenticated. PRF key(s) loaded: ${names}.`);
+    }
     if (blob && blob.byteLength) {
       const b64 = this.b64(blob);
       if (!this._secretsB64.includes(b64)) this._secretsB64.push(b64);
@@ -436,6 +488,7 @@ window.Texcret = {
     }
     if ((got.length && inFront) || (blob && blob.byteLength)) onLoaded && onLoaded();
     else if (!failed && !got.length) this.log("⚠️ No PRF key and no largeBlob secret from that credential. Register one first.");
+    return kemPublicKey;
   },
 
   // Why a PRF result must not be used, or null. (A browser that computes a wrong but stable key can't be
@@ -614,7 +667,7 @@ window.Texcret = {
    */
   V3: {
     SEALED: 1, DOC_HEADER: 2, DOC_BLOCK: 3,
-    R_SECRET: 0, R_PASSWORD: 1, R_PRF: 2, KDF_PBKDF2: 1, KDF_ARGON2ID: 2,
+    R_SECRET: 0, R_PASSWORD: 1, R_PRF: 2, R_XWING: 3, KDF_PBKDF2: 1, KDF_ARGON2ID: 2,
     PBKDF2_MAX_ITERATIONS: 10_000_000, // PBKDF2 is read-only: writers use Argon2id
     ARGON2: { memoryKib: 64 * 1024, iterations: 3, parallelism: 1 }, // what encrypt() writes
     // denial-of-service limits (same as texcret/v3.py)
@@ -622,6 +675,7 @@ window.Texcret = {
     ARGON2_MAX_MEMORY_KIB: 256 * 1024, ARGON2_MAX_ITERATIONS: 16, ARGON2_MAX_PARALLELISM: 8,
     MAX_ARGON2_WORK: 32 * 64 * 1024 * 3, // sum of memory KiB x iterations: 32 recipients at the default cost
     INFO_PRF_WRAP: "texcret/v3/prf-wrap",
+    INFO_XWING_WRAP: "texcret/v3/xwing-wrap",
     INFO_HEADER_MAC: "texcret/v3/header-mac",
     INFO_BLOCK_KEY: "texcret/v3/block-key",
     NO_KEY: "None of the provided secrets (and password) could unwrap the data key.",
@@ -700,6 +754,15 @@ window.Texcret = {
           r.credHash = body.slice(0, 8);
           r.epoch = u32(body.slice(8, 12));
           b = 12;
+        } else if (type === V.R_XWING) {
+          if (len !== 8 + 1120 + 12 + 48) throw new Error("Bad X-Wing recipient length");
+          r.keyId = body.slice(0, 8);
+          r.kemCt = body.slice(8, 1128);
+          r.wrapIv = body.slice(1128, 1140);
+          r.wrappedKey = body.slice(1140);
+          r.supported = true;
+          out.push(r);
+          continue;
         } else { out.push(r); continue; } // unknown type: skip
         r.salt = body.slice(b, b + 16);
         r.wrapIv = body.slice(b + 16, b + 28);
@@ -743,6 +806,7 @@ window.Texcret = {
     return [
       ...[...new Set(this._secretsB64)].map((s) => [V.R_SECRET, s]),
       ...[...this._prfKeys, ...this._prfAltKeys].map((k) => [V.R_PRF, k]),
+      ...this._kemKeys.map((k) => [V.R_XWING, k]),
       ...[...new Set(this._passwords)].map((p) => [V.R_PASSWORD, p]),
     ];
   },
@@ -767,6 +831,24 @@ window.Texcret = {
       this.log(`⚠️ A loaded credential has no key for epoch ${this.epoch} and will NOT open what is encrypted here.`);
     }
     return all.filter(([type, c]) => type === V.R_PASSWORD || (type === V.R_PRF && c.epoch === this.epoch && this._prfKeys.includes(c)));
+  },
+
+  // Wrap key of an X-Wing recipient, or null if its ciphertext is junk.
+  async _xwingWrapKey(r, seed) {
+    const xwing = await this._vendor("xwing");
+    let ss;
+    try {
+      ss = xwing.decapsulate(r.kemCt, seed);
+    } catch (_) {
+      return null;
+    }
+    const ikm = await crypto.subtle.importKey("raw", ss, "HKDF", false, ["deriveKey"]);
+    ss.fill(0);
+    const salt = await crypto.subtle.digest("SHA-256", r.kemCt);
+    return crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt, info: this.concat(this.enc.encode(this.V3.INFO_XWING_WRAP), r.keyId) },
+      ikm, { name: "AES-GCM", length: 256 }, false, ["decrypt"]
+    );
   },
 
   _wrapKey(type, cred, salt) {
@@ -821,15 +903,19 @@ window.Texcret = {
     for (const [type, cred] of this._credentials()) {
       for (const [i, r] of recipients.entries()) {
         if (!r.supported || r.type !== type) continue;
+        if (type === V.R_XWING && this.hex(r.keyId) !== cred.id) continue; // for another key
         let wrapKey;
         try {
-          wrapKey = type === V.R_PASSWORD
+          wrapKey = type === V.R_XWING
+            ? await this._xwingWrapKey(r, cred.seed)
+            : type === V.R_PASSWORD
             ? await this._passwordWrapKey(cred, r.salt, r)
             : await this._wrapKey(type, cred, r.salt);
         } catch (e) {
           failed = e;
           continue;
         }
+        if (!wrapKey) continue;
         try {
           const raw = new Uint8Array(await crypto.subtle.decrypt(
             { name: "AES-GCM", iv: r.wrapIv, additionalData: this.wrapAadV3(pfx, context, i, type) },
@@ -1084,10 +1170,12 @@ window.Texcret = {
   /* ====== Decrypt text content of all .texcreted elements ====== */
   async decretex(nodes) {
     const base64Pattern = this.base64Pattern();
-    const epochs = this.epochsIn(nodes.flatMap((n) => [...(n.nodeValue || "").matchAll(base64Pattern)].map((m) => m[0])));
+    const texts = nodes.flatMap((n) => [...(n.nodeValue || "").matchAll(base64Pattern)].map((m) => m[0]));
+    const epochs = this.epochsIn(texts), kem = this.needsKem(texts);
     if (this._loaded() === 0) {
       this.log("⏩️ No secrets loaded. Authenticating...");
-      await this.authenticate(null, { epochs });
+      // only X-Wing (and maybe legacy) texcrets: no need for an epoch key
+      await this.authenticate(null, { epochs, kem, exact: kem && epochs.size === 0 });
       if (this._loaded() === 0) {
         this.log("❌ No secrets loaded. Can't decretex.");
         return;
@@ -1098,7 +1186,10 @@ window.Texcret = {
       const missing = new Map([...epochs].filter(([e, users]) =>
         [...users].some((u) => (ids.has(u) && !this._prfKeys.some((k) => k.epoch === e && this.hex(k.credHash) === u))
           || this._dropped.has(u))));
-      if (missing.size) await this.authenticate(null, { epochs: missing, exact: true, legacy: false });
+      const missingKem = kem && this._kemKeys.length === 0;
+      if (missing.size || missingKem) {
+        await this.authenticate(null, { epochs: missing, exact: true, kem: missingKem, legacy: false });
+      }
     }
 
     const self = this;
@@ -1288,5 +1379,5 @@ window.Texcret = {
   if (window.addEventListener) window.addEventListener("pagehide", () => T.dropPrfKeys());
 })();
 
-// The page may go offline before a password is entered (README): have Argon2 ready.
-if (window.Texcret.vendorBase) window.Texcret.preload(["argon2"]);
+// The page may go offline before anything is decrypted (README): have the KDF and the KEM ready.
+if (window.Texcret.vendorBase) window.Texcret.preload(["argon2", "xwing"]);

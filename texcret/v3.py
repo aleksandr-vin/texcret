@@ -16,13 +16,14 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
+from . import xwing
 from .constants import MAGIC3, PASSKEY_INFO
 
 VERSION = 3
 KIND_SEALED, KIND_DOC_HEADER, KIND_DOC_BLOCK = 0x01, 0x02, 0x03
 KINDS = (KIND_SEALED, KIND_DOC_HEADER, KIND_DOC_BLOCK)
 
-R_SECRET, R_PASSWORD, R_PRF = 0x00, 0x01, 0x02
+R_SECRET, R_PASSWORD, R_PRF, R_XWING = 0x00, 0x01, 0x02, 0x03
 KDF_PBKDF2, KDF_ARGON2ID = 0x01, 0x02
 PBKDF2_ITERATIONS = 200_000  # legacy: readers only (and the test-vector generator)
 PBKDF2_MAX_ITERATIONS = 10_000_000
@@ -35,11 +36,12 @@ ARGON2_MAX_PARALLELISM = 8
 MAX_ARGON2_WORK = 32 * 64 * 1024 * 3  # 32 recipients at the default cost; sum of memory KiB x iterations over an object's Argon2id recipients
 
 PREFIX_LEN = len(MAGIC3) + 3
-CRED_HASH_LEN = 8
+CRED_HASH_LEN = KEY_ID_LEN = 8
 ID_LEN, KEY_LEN, IV_LEN, SALT_LEN, TAG_LEN = 16, 32, 12, 16, 32
 WRAPPED_LEN = KEY_LEN + 16
 
 INFO_PRF_WRAP = b"texcret/v3/prf-wrap"
+INFO_XWING_WRAP = b"texcret/v3/xwing-wrap"
 INFO_HEADER_MAC = b"texcret/v3/header-mac"
 INFO_BLOCK_KEY = b"texcret/v3/block-key"
 
@@ -97,7 +99,38 @@ class PrfKey:
             raise ValueError("bad PRF epoch key")
 
 
-Secret = t.Union[bytes, PrfKey]  # a largeBlob secret (legacy) or a PRF epoch key
+def key_id(public_key: bytes) -> bytes:
+    return hashlib.sha256(public_key).digest()[:KEY_ID_LEN]
+
+
+@dataclass(frozen=True)
+class PublicKey:
+    """An X-Wing public key to encrypt for; it can't open anything."""
+
+    key: bytes = field(repr=False)
+    label: str = field(default="", compare=False)
+
+    def __post_init__(self) -> None:
+        xwing.check_public_key(self.key)
+
+    @property
+    def id(self) -> bytes:
+        return key_id(self.key)
+
+
+@dataclass(frozen=True)
+class KemKey:
+    """An X-Wing secret key (32-byte seed, derived from a credential's PRF); it only opens."""
+
+    seed: bytes = field(repr=False)
+    id: bytes = field(init=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "id", key_id(xwing.public_key(self.seed)))
+
+
+# A largeBlob secret (legacy), a PRF epoch key, an X-Wing secret key, or (writing only) a public key
+Secret = t.Union[bytes, PrfKey, KemKey, PublicKey]
 PasswordKdf = t.Union[Argon2id, Pbkdf2]
 ARGON2_DEFAULT = Argon2id()
 password_kdf: PasswordKdf = ARGON2_DEFAULT  # what writers use when not told otherwise
@@ -176,6 +209,8 @@ class Recipient:
     kdf: t.Optional[PasswordKdf] = None  # password recipients only
     cred_hash: bytes = b""  # PRF recipients only
     epoch: t.Optional[int] = None  # PRF recipients only
+    key_id: bytes = b""  # X-Wing recipients only
+    kem_ct: bytes = b""  # X-Wing recipients only
     supported: bool = False
 
     @property
@@ -218,6 +253,12 @@ def _parse_recipient(r: Reader) -> Recipient:
         if length != CRED_HASH_LEN + 4 + SALT_LEN + IV_LEN + WRAPPED_LEN:
             raise FormatError("bad PRF recipient length")
         rec.cred_hash, rec.epoch = body.take(CRED_HASH_LEN), body.u32()
+    elif rtype == R_XWING:
+        if length != KEY_ID_LEN + xwing.CT_LEN + IV_LEN + WRAPPED_LEN:
+            raise FormatError("bad X-Wing recipient length")
+        rec.key_id, rec.kem_ct = body.take(KEY_ID_LEN), body.take(xwing.CT_LEN)
+        rec.wrap_iv, rec.wrapped_key, rec.supported = body.take(IV_LEN), body.take(WRAPPED_LEN), True
+        return rec
     else:
         return rec  # unknown type: skip
     rec.salt, rec.wrap_iv, rec.wrapped_key = body.take(SALT_LEN), body.take(IV_LEN), body.take(WRAPPED_LEN)
@@ -241,12 +282,19 @@ def _wrap_aad(pfx: bytes, context: bytes, index: int, rtype: int) -> bytes:
     return pfx + context + struct.pack(">HB", index, rtype)
 
 
-def _typed_secrets(secrets: t.Iterable[Secret]) -> t.List[t.Tuple[int, Secret]]:
-    """largeBlob secrets, then PRF keys, without duplicates."""
+def _typed_secrets(secrets: t.Iterable[Secret], kem_type: type) -> t.List[t.Tuple[int, Secret]]:
+    """largeBlob secrets, PRF keys, then X-Wing keys of `kem_type`, without duplicates."""
     uniq = list(dict.fromkeys(secrets))
-    return [(R_SECRET, s) for s in uniq if not isinstance(s, PrfKey)] + [
-        (R_PRF, s) for s in uniq if isinstance(s, PrfKey)
+    return [
+        (rtype, s)
+        for rtype, cls in ((R_SECRET, bytes), (R_PRF, PrfKey), (R_XWING, kem_type))
+        for s in uniq
+        if isinstance(s, cls)
     ]
+
+
+def _xwing_wrap_key(ss: bytes, ct: bytes, kid: bytes) -> bytes:
+    return hkdf(ss, hashlib.sha256(ct).digest(), INFO_XWING_WRAP + kid)
 
 
 def _secret_wrap_key(secret: Secret, salt: bytes) -> bytes:
@@ -267,7 +315,7 @@ def wrap_recipients(
     """Wrap `key` for every secret, then every password; return recipCount|records."""
     kdf = kdf or password_kdf
     passwords = list(dict.fromkeys(passwords))
-    creds = _typed_secrets(secrets) + [(R_PASSWORD, p) for p in passwords]
+    creds = _typed_secrets(secrets, PublicKey) + [(R_PASSWORD, p) for p in passwords]
     if not creds:
         raise ValueError("no secrets or passwords to encrypt for (the result could never be opened)")
     if len(creds) > MAX_RECIPIENTS:
@@ -286,8 +334,15 @@ def wrap_recipients(
         raise ValueError("a read-only PRF key can't be a recipient")
     out = [struct.pack(">H", len(creds))]
     for i, (rtype, cred) in enumerate(creds):
-        salt, wrap_iv = rand(SALT_LEN), rand(IV_LEN)
         aad = _wrap_aad(pfx, context, i, rtype)
+        if rtype == R_XWING:
+            wrap_iv = rand(IV_LEN)
+            ss, ct = xwing.encapsulate(cred.key)
+            wrapped = AESGCM(_xwing_wrap_key(ss, ct, cred.id)).encrypt(wrap_iv, key, aad)
+            body = cred.id + ct + wrap_iv + wrapped
+            out.append(struct.pack(">BH", rtype, len(body)) + body)
+            continue
+        salt, wrap_iv = rand(SALT_LEN), rand(IV_LEN)
         if rtype != R_PASSWORD:
             wrapped = AESGCM(_secret_wrap_key(cred, salt)).encrypt(wrap_iv, key, aad)
             hint = cred.cred_hash + struct.pack(">I", cred.epoch) if rtype == R_PRF else b""
@@ -312,15 +367,24 @@ def unwrap_key(
     if nothing else opens, that failure is raised as KdfError.
     """
     failed: t.Optional[BaseException] = None
-    attempts = _typed_secrets(secrets) + [(R_PASSWORD, p) for p in passwords]
+    attempts = _typed_secrets(secrets, KemKey) + [(R_PASSWORD, p) for p in passwords]
     for rtype, cred in attempts:
         for i, r in enumerate(recips):
             if not r.supported or r.type != rtype:
                 continue
             try:
-                wk = password_wrap_key(cred, r.salt, r.kdf) if rtype == R_PASSWORD else _secret_wrap_key(cred, r.salt)
+                if rtype == R_XWING:
+                    if r.key_id != cred.id:
+                        continue  # for another key; no need to decapsulate
+                    wk = _xwing_wrap_key(xwing.decapsulate(r.kem_ct, cred.seed), r.kem_ct, r.key_id)
+                elif rtype == R_PASSWORD:
+                    wk = password_wrap_key(cred, r.salt, r.kdf)
+                else:
+                    wk = _secret_wrap_key(cred, r.salt)
             except (HashingError, MemoryError, UnicodeEncodeError) as e:
                 failed = e
+                continue
+            except ValueError:  # a junk X-Wing ciphertext
                 continue
             try:
                 return AESGCM(wk).decrypt(r.wrap_iv, r.wrapped_key, _wrap_aad(pfx, context, i, rtype))

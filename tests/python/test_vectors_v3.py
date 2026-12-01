@@ -76,7 +76,10 @@ def test_document_opens_with_every_credential(v):
             assert doc.open_block(v3.parse(b64d(b["blob_b64"]))) == b64d(b["plaintext_b64"])
 
 
-@pytest.mark.parametrize("v", DOCS, ids=ids(DOCS))
+REPRODUCIBLE = [v for v in DOCS if "encoder" not in v]
+
+
+@pytest.mark.parametrize("v", REPRODUCIBLE, ids=ids(REPRODUCIBLE))
 def test_document_reproduces_vector_bytes(v):
     rand, left = replay(v)
     doc = v3.Doc.new(*split(v["credentials"]), rand, kdf_of(v))

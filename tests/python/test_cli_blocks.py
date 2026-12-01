@@ -206,6 +206,7 @@ def test_cli_encrypt_file_matches_vector_bytes(tmp_path, monkeypatch):
         hibp=False,
         security_key=False,
         epoch=1,
+        recipients_file=None,
     )
     assert left == []
     out = (tmp_path / "out" / (v["name"] + ".enc")).read_bytes()

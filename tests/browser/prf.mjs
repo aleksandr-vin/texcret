@@ -4,9 +4,9 @@
 //
 // Not part of `npm test`: CI's container has no browser. Same flow, mocked: tests/js/prf.test.mjs.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -155,6 +155,36 @@ try {
   const creds = (await send("WebAuthn.getCredentials", { authenticatorId: first })).credentials;
   assert.equal(creds.length, 2, "registering on a reloaded page adds a credential, it never replaces one");
   console.log("ok  registering again never replaces a credential");
+
+  // #6: enroll in Chrome, encrypt with the CLI and nothing but recipients.txt (empty HOME), decrypt in Chrome
+  await open("/enroll.html");
+  const line = await run(`await document.querySelector("#register").onclick(); return document.querySelector("#key").value;`);
+  assert.match(line, /^texcret1pq[A-Za-z0-9_-]+ texcret$/);
+  await open("/enroll.html");
+  const again = await run(`await document.querySelector("#authenticate").onclick(); return document.querySelector("#key").value;`);
+  const work = mkdtempSync(join(tmpdir(), "texcret-cli-"));
+  try {
+    writeFileSync(join(work, "recipients.txt"), `${line}\n${again}\n`);
+    writeFileSync(join(work, "a.md"), "{% texcret %}written with public keys{% endtexcret %}");
+    const cli = (...args) => execFileSync("uv", ["run", "--no-sync", "python", "-m", "texcret.cli", ...args], {
+      cwd: fileURLToPath(new URL("../..", import.meta.url)), stdio: "pipe",
+      env: { ...process.env, HOME: work, UV_CACHE_DIR: join(work, "uv"), UV_PYTHON_DOWNLOADS: "never" } });
+    cli("texcret", join(work, "a.md"), "--in-file", "--recipients", join(work, "recipients.txt"));
+    const md = () => readFileSync(join(work, "a.md"), "utf8");
+    writeFileSync(join(work, "a.md"), md() + "{% texcret %}second batch{% endtexcret %}");
+    cli("texcret", join(work, "a.md"), "--in-file", "--recipients", join(work, "recipients.txt"));
+    const texts = [...md().matchAll(/VFhDMwAA[A-Za-z0-9+/=\s]+/g)].map((m) => m[0]);
+    assert.equal(texts.length, 4); // two headers, two blocks
+    await open("/demo.html");
+    const got = await run(`
+      const nodes = ${JSON.stringify(texts)}.map((t) => document.body.appendChild(document.createElement("p")).appendChild(document.createTextNode(t)));
+      await Texcret.decretex(nodes);
+      return nodes.map((n) => n.nodeValue.trim()).concat(__logs);`);
+    assert.deepEqual(got.slice(0, 4), ["", "written with public keys", "", "second batch"], got.join("\n"));
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+  console.log("ok  enroll in Chrome, encrypt with only recipients.txt in the CLI (two batches), decrypt in Chrome");
 
   await send("WebAuthn.removeVirtualAuthenticator", { authenticatorId: first });
   await addAuthenticator(false);

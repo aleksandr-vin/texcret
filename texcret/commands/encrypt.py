@@ -5,7 +5,7 @@ import typer
 from rich import print
 from rich.progress import track
 
-from texcret import passwords, prf, v3
+from texcret import passwords, prf, recipients, v3
 from texcret.utils import prep_secrets
 
 
@@ -26,6 +26,13 @@ def encrypt(
         False, "--security-key", help="Also use this origin's PRF credentials on the plugged-in security key"
     ),
     epoch: int = typer.Option(prf.DEFAULT_EPOCH, min=0, max=2**32 - 1, help="Current epoch: PRF keys to encrypt for"),
+    recipients_file: Path = typer.Option(
+        None,
+        "--recipients",
+        exists=True,
+        readable=True,
+        help="File of public keys to encrypt for. Alone, it needs no stored secrets, password or security key",
+    ),
     allow_weak_password: bool = typer.Option(
         False, "--allow-weak-password", help="Encrypt even for passwords that fail the strength (or --hibp) check; loud warning"
     ),
@@ -34,17 +41,24 @@ def encrypt(
     ),
 ):
     """Encrypt files."""
-    (storage_secrets, used_passwords) = prep_secrets(
-        origin,
-        password,
-        use_arg_passwords=arg_passwords,
-        force_secrets=force_secrets,
-        allow_external_password_cache=allow_external_password_cache,
-        reset_external_cache=reset_external_cache,
-        security_key=security_key,
-        epochs={epoch: None},
-    )
-    write_secrets = prf.writers(storage_secrets, epoch, warn=lambda m: typer.secho(m, fg="red"))
+    try:
+        public_keys = recipients.load(recipients_file) if recipients_file else []
+    except ValueError as e:
+        typer.secho(str(e), fg="red")
+        raise typer.Exit(11) from None
+    storage_secrets, used_passwords = [], []
+    if not recipients.alone(recipients_file, password, security_key):
+        (storage_secrets, used_passwords) = prep_secrets(
+            origin,
+            password,
+            use_arg_passwords=arg_passwords,
+            force_secrets=force_secrets,
+            allow_external_password_cache=allow_external_password_cache,
+            reset_external_cache=reset_external_cache,
+            security_key=security_key,
+            epochs={epoch: None},
+        )
+    write_secrets = prf.writers(storage_secrets, epoch, warn=lambda m: typer.secho(m, fg="red")) + public_keys
 
     if not write_secrets and not used_passwords:
         typer.secho(f"No PRF keys (epoch {epoch}) or passwords to encrypt for.", fg="red")

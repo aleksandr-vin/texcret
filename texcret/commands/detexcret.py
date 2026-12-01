@@ -144,9 +144,10 @@ def detexcret(
         return
 
     epochs: prf.Epochs = {}
+    kem = False
     if security_key:
-        texts = [p.read_text(encoding="utf-8") for p in action_paths]
-        epochs = prf.epochs_in(f.blob for x in texts for f in blocks.scan(x))
+        found = [f.blob for p in action_paths for f in blocks.scan(p.read_text(encoding="utf-8"))]
+        epochs, kem = prf.epochs_in(found), prf.needs_kem(found)
     (storage_secrets, used_passwords) = prep_secrets(
         origin,
         password,
@@ -154,8 +155,9 @@ def detexcret(
         force_secrets=force_secrets,
         allow_external_password_cache=allow_external_password_cache,
         reset_external_cache=reset_external_cache,
-        security_key=security_key and bool(epochs),
+        security_key=security_key and (bool(epochs) or kem),
         epochs=epochs,
+        kem=kem,
     )
 
     for p in track(action_paths, description="Detexcreting"):

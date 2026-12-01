@@ -163,11 +163,11 @@ test("Argon2 is preloaded, the rest on first use; pinned, once each, next to tex
   const page = fakePage();
   const { Texcret } = page.load();
   await tick(); // nothing asked for it: the script itself preloads
-  assert.deepEqual(paths(page), [Texcret.VENDOR.argon2.path]);
+  assert.deepEqual(paths(page), [Texcret.VENDOR.argon2.path, Texcret.VENDOR.xwing.path]);
   await Texcret.loadPassword(await Texcret.genPassphrase());
   assert.ok(await Texcret.encrypt(Texcret.enc.encode("x"), "---"));
   assert.ok(await Texcret.encrypt(Texcret.enc.encode("y"), "---"));
-  assert.deepEqual(paths(page).sort(), Object.entries(Texcret.VENDOR).filter(([n]) => n !== "xwing").map(([, v]) => v.path).sort());
+  assert.deepEqual(paths(page).sort(), Object.values(Texcret.VENDOR).map((v) => v.path).sort());
   for (const s of page.added) {
     const v = Object.values(Texcret.VENDOR).find((x) => s.src.endsWith(x.path));
     assert.equal(s.integrity, v.integrity);
@@ -201,7 +201,7 @@ test("a blocked library is not refetched for every recipient", async () => {
   const v = vectorsV3.vectors.find((x) => x.id === "sealed-argon2-mixed");
   Texcret._passwords = ["one wrong password", "another wrong one"];
   assert.equal(await Texcret.decrypt(b64ToU8(v.blob_b64)), undefined);
-  assert.equal(page.added.length, 1);
+  assert.equal(page.added.length, 2, "argon2 and xwing, once each");
 });
 
 test("a wordlist of the right length but repeated words is refused", async () => {

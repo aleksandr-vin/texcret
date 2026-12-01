@@ -27,7 +27,8 @@ def decrypt(
     ),
 ):
     """Decrypt files."""
-    epochs = prf.epochs_in(p.read_bytes() for p in paths) if security_key else {}
+    blobs = [p.read_bytes() for p in paths] if security_key else []
+    epochs, kem = prf.epochs_in(blobs), prf.needs_kem(blobs)
     (storage_secrets, used_passwords) = prep_secrets(
         origin,
         password,
@@ -35,8 +36,9 @@ def decrypt(
         force_secrets=force_secrets,
         allow_external_password_cache=allow_external_password_cache,
         reset_external_cache=reset_external_cache,
-        security_key=security_key and bool(epochs),
+        security_key=security_key and (bool(epochs) or kem),
         epochs=epochs,
+        kem=kem,
     )
 
     for encp in track(paths, description="Decrypting"):

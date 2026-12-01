@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Texcret enrollment</title>
+<style>
+  body { font: 16px system-ui, sans-serif; margin: 16px; max-width: 46em; }
+  button { font: inherit; padding: 6px 12px; margin: 4px 0; }
+  textarea { width: 100%; box-sizing: border-box; font-family: ui-monospace, monospace; font-size: 13px; }
+  #log { white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 13px; }
+</style>
+<h2>Texcret enrollment</h2>
+<p>Get the public key of a security key or passkey, to be put in a <code>recipients.txt</code>. Whoever has it can
+encrypt for you; only the authenticator, on this site, can decrypt.</p>
+<p><label for="user-name">Name shown by the authenticator:</label> <input id="user-name" value="texcret"></p>
+<p><button id="register">Register a new credential</button> then get its key</p>
+<p><button id="authenticate">Use an existing credential</button></p>
+<p><label for="key">Public key line:</label>
+<textarea id="key" rows="8" readonly></textarea>
+<button id="copy" disabled>Copy</button> <span id="key-id"></span></p>
+<p>Enroll at least two authenticators: losing all of them loses the content. Enrolling the same credential again gives
+the same key, except in browsers that get security keys wrong (see the README); text for such a key still opens in
+correct browsers.</p>
+<div id="log"></div>
+<script>
+  const $ = (sel) => document.querySelector(sel);
+  const log = (...a) => { $("#log").textContent += a.join(" ") + "\n"; };
+
+  async function init() {
+    Texcret.log = log;
+    Texcret.setRPName("Tex(t Se)cret");
+
+    async function show(publicKey) {
+      if (publicKey) {
+        const id = Texcret.hex(await Texcret.keyId(publicKey));
+        $("#key").value = (await Texcret.publicKeyText(publicKey)) + " " + ($("#user-name").value.trim() || "texcret");
+        $("#key-id").textContent = "key ID " + id;
+        $("#copy").disabled = false;
+      }
+      Texcret.cleanSecrets(); // nothing secret is needed any more
+    }
+
+    $("#register").onclick = async () => {
+      const name = $("#user-name").value.trim() || "texcret";
+      Texcret.setUser(name, name);
+      await show(await Texcret.registerPrfCredential(null, { kem: true, exact: true }));
+    };
+    $("#authenticate").onclick = async () => {
+      await show(await Texcret.authenticate(null, { kem: true, exact: true, legacy: false }));
+    };
+    $("#copy").onclick = () => navigator.clipboard.writeText($("#key").value);
+    Texcret.preload(["xwing"]);
+  }
+</script>
+<script defer src="texcret.js" onload="init();"></script>
+</html>

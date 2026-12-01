@@ -24,7 +24,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root, for `texcret`
 
-from texcret import v3  # noqa: E402
+from texcret import recipients, v3, xwing  # noqa: E402
 from texcret.blocks import to_markdown  # noqa: E402
 
 OUT = Path(__file__).with_name("v3.json")
@@ -58,19 +58,51 @@ def b64(b: bytes) -> str:
     return base64.b64encode(b).decode()
 
 
+def derand_encapsulate(label: str):
+    """xwing.encapsulate with fixed randomness (EncapsulateDerand of the draft); kyber-py is a test-only
+    dependency, because `cryptography` has no deterministic encapsulation."""
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+    from kyber_py.ml_kem import ML_KEM_768
+
+    count = iter(range(1000))
+
+    def encapsulate(pk: bytes):
+        eseed = fixed(f"{label}/eseed/{next(count)}", 64)
+        ss_m, ct_m = ML_KEM_768._encaps_internal(pk[:1184], eseed[:32])
+        ek = X25519PrivateKey.from_private_bytes(eseed[32:])
+        ct_x, pk_x = ek.public_key().public_bytes_raw(), pk[1184:]
+        ss_x = ek.exchange(X25519PublicKey.from_public_bytes(pk_x))
+        return xwing._combine(ss_m, ss_x, ct_x, pk_x), ct_m + ct_x
+
+    return encapsulate
+
+
+def with_xwing(vid: str, make, *args):
+    """Run make(vid, ...) for "X" credentials (public keys): not reproducible from random_hex alone."""
+    real, xwing.encapsulate = xwing.encapsulate, derand_encapsulate(vid)
+    try:
+        v = make(vid, *args)
+    finally:
+        xwing.encapsulate = real
+    return {**v, "encoder": "X-Wing encapsulation is random"}
+
+
 def prf_json(k: v3.PrfKey) -> dict:
     return {"type": "prf", "cred_hash_b64": b64(k.cred_hash), "epoch": k.epoch, "key_b64": b64(k.key)}
 
 
 def creds(vid: str, spec: list) -> tuple[list, list, list]:
-    """spec: "S" (largeBlob secret), an int (PRF key of that epoch) or a password. In encoder order."""
+    """spec: "S" (largeBlob secret), "X" (X-Wing), an int (PRF key of that epoch) or a password. In encoder order."""
     secrets = [fixed(f"{vid}/secret/{i}", 32) for i, c in enumerate(spec) if c == "S"]
     prf = [v3.PrfKey(fixed(f"{vid}/cred/{i}", 8), c, fixed(f"{vid}/prf/{i}", 32))
            for i, c in enumerate(spec) if isinstance(c, int)]
-    passwords = [c for c in spec if c != "S" and not isinstance(c, int)]
+    seeds = [fixed(f"{vid}/seed/{i}", 32) for i, c in enumerate(spec) if c == "X"]
+    passwords = [c for c in spec if c not in ("S", "X") and not isinstance(c, int)]
     listed = [{"type": "secret", "secret_b64": b64(s)} for s in secrets]
     listed += [prf_json(k) for k in prf]
-    secrets += prf
+    listed += [{"type": "xwing", "seed_b64": b64(s), "public_key": recipients.to_text(xwing.public_key(s))}
+               for s in seeds]
+    secrets += prf + [v3.PublicKey(xwing.public_key(s)) for s in seeds]
     listed += [{"type": "password", "password": p} for p in passwords]
     return secrets, passwords, listed
 
@@ -208,6 +240,11 @@ def main() -> None:
                [1, 4294967295, "first password, then several more words!"], ARGON2_TEST),
         document("doc-prf", [b"prf block one", "two ✓".encode()], [1, 2, "argon document passphrase 42"], ARGON2_TEST),
         sealed("sealed-prf-and-largeblob", "---", b"migration: both", ["S", 1]),
+        # X-Wing public keys (#6)
+        with_xwing("sealed-xwing", sealed, "---", b"For one public key\n", ["X"]),
+        with_xwing("sealed-xwing-mixed", sealed, "---", "Two keys 🔑, an epoch key and a password".encode(),
+                   ["X", "X", 1, "first password, then several more words!"], ARGON2_TEST),
+        with_xwing("doc-xwing", document, [b"xwing block one", "two ✓".encode()], ["X", "X"]),
     ]
     by_id = {v["id"]: v for v in vectors}
 
@@ -248,6 +285,9 @@ def main() -> None:
         bytes([v3.R_PASSWORD]) + struct.pack(">HBI", 81, v3.KDF_PBKDF2, 7_000_000) + fixed(f"heavy/{i}", 76)
         for i in range(3)
     )
+    xw_v = by_id["sealed-xwing"]
+    xw_rec = 9 + 12 + 2 + 3 + 2  # type1 len2 keyId8 ct1120 wrapIv12 wrapped48
+    xw_other = {"type": "xwing", "seed_b64": b64(fixed("unrelated seed", 32))}
     prf_v = by_id["sealed-prf"]
     prf_rec = 9 + 12 + 2 + 3 + 2  # type1 len2 credHash8 epoch4 ...
     a2 = by_id["sealed-argon2-password"]
@@ -336,6 +376,20 @@ def main() -> None:
          "use": prf_v["credentials"], "expect": "error"},
         {"id": "prf-bad-record-length", "blob_b64": set_byte(prf_v["blob_b64"], prf_rec + 2, 87),
          "use": prf_v["credentials"], "expect": "error"},
+        {"id": "xwing-wrong-key", "blob_b64": xw_v["blob_b64"], "use": [xw_other], "expect": "no-key"},
+        {"id": "xwing-kem-ciphertext-flip", "blob_b64": flip(xw_v["blob_b64"], xw_rec + 3 + 8),
+         "use": xw_v["credentials"], "expect": "no-key"},
+        {"id": "xwing-x25519-share-zero", "blob_b64": b64(
+            base64.b64decode(xw_v["blob_b64"])[: xw_rec + 3 + 8 + 1088] + bytes(32)
+            + base64.b64decode(xw_v["blob_b64"])[xw_rec + 3 + 8 + 1120 :]),
+         "use": xw_v["credentials"], "expect": "no-key"},
+        {"id": "xwing-key-id-of-another-key", "blob_b64": b64(
+            base64.b64decode(xw_v["blob_b64"])[: xw_rec + 3]
+            + v3.key_id(xwing.public_key(fixed("unrelated seed", 32)))
+            + base64.b64decode(xw_v["blob_b64"])[xw_rec + 3 + 8 :]),
+         "use": [xw_other], "expect": "no-key"},
+        {"id": "xwing-bad-record-length", "blob_b64": set_byte(xw_v["blob_b64"], xw_rec + 2, 0xA3),
+         "use": xw_v["credentials"], "expect": "error"},
         {"id": "argon2-wrong-password", "blob_b64": a2["blob_b64"],
          "use": [{"type": "password", "password": "correct horse battery stapler"}], "expect": "no-key"},
         {"id": "argon2-params-changed", "blob_b64": a2_with(a2_mem, ">I", 2048),  # valid, but not what wrapped it

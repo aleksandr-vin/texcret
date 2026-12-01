@@ -236,6 +236,7 @@ def prep_secrets(
     reset_external_cache: bool,
     security_key: bool = False,
     epochs: prf.Epochs = {prf.DEFAULT_EPOCH: None},
+    kem: bool = False,
 ):
     pwds: t.List[str] = []
     for i, p in enumerate(password or [], start=1):
@@ -287,7 +288,7 @@ def prep_secrets(
         raise typer.Exit(11) from None
     if security_key:
         try:
-            storage_secrets += prf.read_security_key(origin, epochs)
+            storage_secrets += prf.read_security_key(origin, epochs, kem=kem)
         except prf.PrfError as e:
             typer.secho(str(e), fg="red")
             raise typer.Exit(11) from None
