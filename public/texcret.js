@@ -8,8 +8,8 @@
 
 (() => { // not indented, to keep the history readable
 
-if (window.Texcret && window.Texcret.VERSION) { // a second copy would take the first one's place
-  console.log(`Texcret ${window.Texcret.VERSION} is already loaded.`);
+if (window.Texcret && typeof window.Texcret.decrypt === "function") { // a second copy would take the first one's place
+  console.log(`Texcret ${window.Texcret.VERSION} is already loaded; this copy and its data- attributes are ignored.`);
   return;
 }
 
@@ -63,7 +63,7 @@ const trusted = (() => {
   }
 })();
 
-let magicStarted = false;
+let magicDone = false; // magic() can be called again, for texcrets added later
 
 window.Texcret = {
   VERSION: "0.8.0-dev", // set by tools/release.py
@@ -1417,8 +1417,6 @@ window.Texcret = {
   /* ====== Magic: find all nodes that contain WUtMQjIA.... texcrets and add click-callback to decretex them ====== */
   async magic() {
     if (refusal) return this._refuse();
-    if (magicStarted) return;
-    magicStarted = true;
     let self = this;
     let isAltPressed = false;
 
@@ -1438,9 +1436,15 @@ window.Texcret = {
         if (self) {
           el.addEventListener('click', async () => {
             self && el.addEventListener('dblclick', async () => {
-              if (self) {
+              if (self && !magicDone) {
                 self = null;
-                await window.Texcret.decretex(matches.map((v) => v.node));
+                magicDone = true;
+                try {
+                  await window.Texcret.decretex(matches.map((v) => v.node));
+                } catch (e) {
+                  magicDone = false;
+                  throw e;
+                }
                 window.Texcret.enableReloadOnVisChange();
                 console.log("🪄");
                 delete window.Texcret.magic;

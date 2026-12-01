@@ -108,7 +108,7 @@ def test_before_the_first_release(empty, site):
     out = site(empty)
     assert (out / "texcret.js").exists() and not list(out.glob("v[0-9]*"))
     (empty / "README.md").write_text((empty / "README.md").read_text().replace("sha384-...", "sha384-AAAA"))
-    with pytest.raises(ValueError, match="there is none"):
+    with pytest.raises(ValueError, match="not that of X.Y.Z"):
         release.check(empty)
 
 
@@ -133,7 +133,7 @@ CHANGES = {
     "signature": lambda r: sign(r, "two"),
     "signers": lambda r: (r / "allowed_signers").unlink(),
     "project": lambda r: set_version(r, "1.2.4"),
-    "list hash": lambda r: (r / "releases.txt").write_text("1.2.3 sha384-AAAA\n"),
+    "list hash": lambda r: (r / "releases.txt").write_text(re.sub(r"sha384-\S+", "sha384-AAAA", (r / "releases.txt").read_text(), count=1)),
     "list": lambda r: (r / "releases.txt").write_text(""),
     "readme url": lambda r: (r / "README.md").write_text((r / "README.md").read_text().replace("/v1.2.3/", "/v1.2.2/")),
     "readme hash": lambda r: (r / "README.md").write_text(re.sub('integrity="sha384-[^"]*', 'integrity="sha384-AAAA', (r / "README.md").read_text())),
@@ -233,15 +233,65 @@ def test_site_verifies_the_tag_not_only_the_checkout(repo, tmp_path):
 def test_withdrawn(repo, site):
     make(repo, "1.3.0")
     p = repo / "releases.txt"
-    p.write_text(p.read_text().replace("\n", " withdrawn\n", 1))
+    release.withdraw(repo, "1.2.3")
     git(repo, "tag", "-d", "1.2.3")
     assert [x.name for x in site(repo).glob("v[0-9]*")] == ["v1.3.0"]
     make(repo, "1.4.0")
     assert p.read_text().splitlines()[0].endswith(" withdrawn")
+    with pytest.raises(ValueError, match="not in"):
+        release.withdraw(repo, "9.9.9")
 
 
-@pytest.mark.parametrize("text", ["1.2.3\n", "1.2.3 sha384-x gone\n", "../x sha384-x\n", "1.2.3 md5\n", "\n",
-                                  "1.2.3 sha384-x\n1.2.3 sha384-y\n", "1.10.0 sha384-x\n1.9.0 sha384-x\n"])
+def test_withdrawing_the_last_release(repo, site):
+    first = (repo / "README.md").read_text()
+    make(repo, "1.3.0")
+    release.withdraw(repo, "1.3.0")
+    release.dev(repo, "1.4.0")
+    assert (repo / "README.md").read_text() == first  # the one before it
+    assert [x.name for x in site(repo).glob("v[0-9]*")] == ["v1.2.3"]
+    release.withdraw(repo, "1.2.3")
+    assert "texcret/vX.Y.Z/" in (repo / "README.md").read_text()
+    (repo / "allowed_signers").write_text("")  # the key was stolen
+    release.check(repo)
+    assert not list(site(repo).glob("v[0-9]*"))
+    allow(repo, "two")
+    make(repo, "1.4.0", key="two")
+    assert [x.name for x in site(repo).glob("v[0-9]*")] == ["v1.4.0"]
+
+
+def test_giving_up_a_prepared_release(repo, site):
+    make(repo, "1.3.0", tag=False)
+    release.withdraw(repo, "1.3.0")
+    release.dev(repo, "1.4.0")
+    assert [x.name for x in site(repo).glob("v[0-9]*")] == ["v1.2.3"]
+
+
+def test_a_release_can_not_drop_out_of_the_list(repo, tmp_path, site):
+    make(repo, "1.3.0")
+    p = repo / "releases.txt"
+    text = p.read_text()
+    p.write_text(text.split("\n", 1)[1])
+    fails(repo, "1.2.3 is a release, but not in", tmp_path)
+    p.write_text(text)
+    release.dev(repo, "1.4.0")
+    git(repo, "commit", "-qam", "dev")
+    git(repo, "tag", "1.3.1")  # of the CLI only
+    assert len(list(site(repo).glob("v[0-9]*"))) == 2
+
+
+def test_branches_and_hidden_files(repo, site):
+    git(repo, "branch", "1.2.3", "0.7.0")  # not the tag
+    (repo / "public/.hidden").write_text("")
+    (repo / "public/vendor/.hidden").write_text("")
+    release.dev(repo, "1.3.0")
+    out = site(repo)
+    assert (out / "v1.2.3/texcret.js").exists() and not list(out.rglob(".hidden"))
+
+
+@pytest.mark.parametrize("text", [
+    "1.2.3\n", "1.2.3 sha384-x\n", "1.2.3 sha384-x sha384-x gone\n", "../x sha384-x sha384-x\n", "1.2.3 md5 sha384-x\n", "\n",
+    "1.2.3 sha384-x sha384-x\n" * 2, "1.10.0 sha384-x sha384-x\n1.9.0 sha384-x sha384-x\n",
+])
 def test_bad_release_lists(repo, text):
     (repo / "releases.txt").write_text(text)
     with pytest.raises(ValueError):
@@ -276,7 +326,6 @@ def test_prepare_drops_the_old_signature_and_writes_all_or_nothing(repo):
 
 def test_prepare_refuses_versions_that_can_not_come_next(repo):
     make(repo, "1.4.0")
-    listed = (repo / "releases.txt").read_text()
     (repo / "public/texcret.js").write_text(release.with_version(repo, "1.3.0-dev"))
     with pytest.raises(ValueError, match="not later"):
         release.check(repo)
@@ -284,7 +333,7 @@ def test_prepare_refuses_versions_that_can_not_come_next(repo):
     with pytest.raises(ValueError, match="later release"):
         release.prepare(repo)
     git(repo, "tag", "-d", "1.4.0")
-    (repo / "releases.txt").write_text(listed.rstrip("\n") + " withdrawn\n")
+    release.withdraw(repo, "1.4.0")
     set_version(repo, "1.4.0")
     (repo / "public/texcret.js").write_text(release.with_version(repo, "1.4.0"))
     with pytest.raises(ValueError, match="was withdrawn"):

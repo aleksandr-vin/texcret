@@ -442,12 +442,11 @@ and keep your copy: that is what later releases have to match.
 
     V=X.Y.Z; B=https://aleksandr.vin/texcret/v$V
     curl -fO $B/manifest.json -fO $B/manifest.json.sig
-    # allowed_signers: your copy
     ssh-keygen -Y verify -f allowed_signers -I texcret-release -n texcret-release -s manifest.json.sig < manifest.json
     grep -E '"version"|"texcret.js"' manifest.json
     curl -f $B/texcret.js | openssl dgst -sha384 -binary | base64
 
-The version must be the one you asked for (an old release has a valid signature too), the two hashes must be the same,
+`allowed_signers` is your copy. The version must be the one you asked for (an old release has a valid signature too), the two hashes must be the same,
 and equal to the `integrity` on your page. That covers the libraries too: `texcret.js` has their hashes. It
 shows nothing about what the server sends to others, so let `integrity` check it on every load. The signature (ECDSA P-256) isn't
 post-quantum: it proves something only while nobody can break that. ML-DSA should replace it once OpenSSH has it.
@@ -497,9 +496,10 @@ Once, create a key in Secretive, only for this and with "require authentication"
 
     echo "texcret-release namespaces=\"texcret-release\" $(cut -d' ' -f1,2 ~/.ssh/texcret-release.pub)" >> allowed_signers
 
-`ssh-keygen` finds Secretive only through `SSH_AUTH_SOCK` (it ignores `IdentityAgent` in `~/.ssh/config`):
+`ssh-keygen` finds Secretive only through `SSH_AUTH_SOCK` (it ignores `IdentityAgent` in `~/.ssh/config`), so put this
+before the signing command in step 2, if it isn't set:
 
-    export SSH_AUTH_SOCK=~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh
+    SSH_AUTH_SOCK=~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh
 
 For each release:
 
@@ -509,11 +509,15 @@ For each release:
 2. Sign it with the command `prepare` prints, run `uv run python tools/release.py check`, and commit everything,
    `manifest.json.sig` included.
 3. Tag the merged commit `X.Y.Z` and release the CLI. Never move a released tag: pages that embed it would break.
-4. Deploy: `gh workflow run static.yml`. It publishes `texcret.js` and `vendor/` of every release in `releases.txt` at
+4. Deploy soon (the README already links to the new version): `gh workflow run static.yml`. It publishes `texcret.js` and `vendor/` of every release in `releases.txt` at
    `/vX.Y.Z/`, and the current pages at the root. It stops if a tag, signature, hash or version is missing or wrong.
    These checks are against mistakes; whoever can change this repository can change them.
 5. `uv run python tools/release.py dev <next version>`. Until then, CI refuses any change to the released files.
 
-To take a bad release down, add `withdrawn` to its line in `releases.txt` (pages that embed it stop working), and deploy.
+To take a bad release down (pages that embed it stop working), or to give up one that was prepared but never tagged, run
+`uv run python tools/release.py withdraw X.Y.Z`, then `dev <next version>` if it was the last one, commit and deploy. The
+root of the site has the current `texcret.js`, so fix that too.
+
 The key can't be backed up. For a new one (another Mac), add its line to `allowed_signers` and keep the old line, so that
-older releases still verify; if the old key was misused, remove its line and withdraw its releases.
+older releases still verify; if the old key was misused, remove its line and withdraw its releases. Don't put
+`valid-before` on an old line: old releases would stop verifying.

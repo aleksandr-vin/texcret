@@ -126,15 +126,36 @@ test("works where the policy forbids our Trusted Types policy but doesn't enforc
   assert.equal(Texcret.refused, null);
 });
 
-test("a second copy leaves the first one alone, and magic starts once", async () => {
+test("a second copy leaves the first one alone, but an element with its name doesn't", () => {
   const window = {};
-  let keydowns = 0;
-  const globals = { document: doc({}, { addEventListener: (n) => { if (n === "keydown") keydowns++; }, body: {}, createTreeWalker: () => ({ nextNode: () => null }) }),
-    NodeFilter: {}, setTimeout: (f) => f() };
-  const { Texcret } = loadTexcret({ window, globals });
-  assert.equal(loadTexcret({ window, globals }).Texcret, Texcret);
-  await Promise.all([Texcret.magic(), Texcret.magic()]);
-  assert.equal(keydowns, 1);
+  const { Texcret } = loadTexcret({ window });
+  assert.equal(loadTexcret({ window, argon2: null }).Texcret, Texcret);
+  assert.equal(typeof loadTexcret({ window: { Texcret: { VERSION: {} } } }).Texcret.encrypt, "function");
+});
+
+test("magic() called again finds new texcrets, and the pattern decrypts once", async () => {
+  let nodes = [];
+  const element = () => ({ nodeType: 1, style: {}, on: [],
+    addEventListener(name, fn) { this.on.push([name, fn]); },
+    async fire(name) { const now = this.on.filter(([n]) => n === name); this.on = this.on.filter(([n]) => n !== name); await Promise.all(now.map(([, fn]) => fn())); } });
+  const text = (el) => ({ nodeValue: "VFhDMwAAAw==", parentElement: el, parentNode: el, nodeType: 3 });
+  const document = doc({}, { body: {}, createTreeWalker: () => { const left = [...nodes]; return { nextNode: () => left.shift() }; } });
+  const window = {};
+  const { Texcret: T } = loadTexcret({ window, globals: { document, NodeFilter: {}, Node: { ELEMENT_NODE: 1, DOCUMENT_NODE: 9 },
+    setTimeout: (f, ms) => (ms === 1000 ? f() : undefined) } });
+  const calls = [];
+  T.decretex = async (ns) => { calls.push(ns.length); if (calls.length === 1) throw new Error("no"); };
+  T.enableReloadOnVisChange = () => {};
+  const pattern = async (el) => { const a = el.fire("dblclick"); await null; const b = el.fire("click"); await null; void a; void b; await el.fire("dblclick"); };
+  const [one, two] = [element(), element()];
+  nodes = [text(one)];
+  await T.magic();
+  await assert.rejects(pattern(one), /no/);
+  nodes = [text(one), text(two)];
+  await Promise.all([T.magic(), T.magic()]); // twice: the second one must not fail at the end
+  await pattern(two);
+  assert.deepEqual(calls, [1, 2]);
+  assert.equal(window.Texcret, undefined);
 });
 
 test("a module or bundle finds its attributes on the script tag", () => {

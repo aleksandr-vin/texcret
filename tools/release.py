@@ -4,12 +4,13 @@
                                                   public/manifest.json and releases.txt
     uv run python tools/release.py check          all of these agree (CI does it too)
     uv run python tools/release.py dev X.Y.Z      open the next version: the released files may change again
+    uv run python tools/release.py withdraw X.Y.Z take a release off the site, and out of the README
     uv run python tools/release.py site NEW_DIR   assemble the site: public/ and, at vX.Y.Z/, every release
 
 A release is texcret.js and vendor/. Its manifest lists their SHA-384 and is signed by hand with an SSH
 key (ssh-keygen -Y).
-releases.txt pins every manifest ("X.Y.Z sha384-..."), so that a release can't change or vanish unnoticed;
-"withdrawn" after a line takes that release off the site. allowed_signers has the current and former keys.
+releases.txt pins every manifest and texcret.js ("X.Y.Z sha384-... sha384-... [withdrawn]"), so that a release
+can't change or vanish unnoticed. allowed_signers has the current and former keys.
 """
 
 import base64
@@ -75,18 +76,35 @@ def project_version(root: Path) -> str:
 
 
 def releases(root: Path) -> dict:
-    """version -> (SHA-384 of its manifest, is it withdrawn), oldest first."""
+    """version -> (SHA-384 of its manifest, of its texcret.js, is it withdrawn), oldest first."""
     out = {}
     path = root / LIST
     for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else []:
         fields = line.split()
-        if len(fields) not in (2, 3) or fields[2:] not in ([], ["withdrawn"]) or not fields[1].startswith("sha384-"):
+        if len(fields) not in (3, 4) or fields[3:] not in ([], ["withdrawn"]) or not all(f.startswith("sha384-") for f in fields[1:3]):
             raise ValueError(f"{LIST}: bad line {line!r}")
         if out and order(fields[0]) <= order(list(out)[-1]):
             raise ValueError(f"{LIST}: {fields[0]} is out of order")
         order(fields[0])
-        out[fields[0]] = (fields[1], len(fields) == 3)
+        out[fields[0]] = (fields[1], fields[2], len(fields) == 4)
     return out
+
+
+def write_releases(root: Path, known: dict) -> None:
+    lines = [f"{v} {manifest} {js}{' withdrawn' * gone}\n" for v, (manifest, js, gone) in known.items()]
+    (root / LIST).write_text("".join(lines), encoding="utf-8")
+
+
+def for_readme(known: dict) -> tuple:
+    """(version, integrity) the README must have: of the last release that isn't withdrawn."""
+    good = [(v, js) for v, (_, js, gone) in known.items() if not gone]
+    return good[-1] if good else ("X.Y.Z", "sha384-...")
+
+
+def readme_for(root: Path, known: dict) -> str:
+    version, integrity = for_readme(known)
+    text = URL_RE.sub(rf"\g<1>{version}\g<3>", (root / "README.md").read_text(encoding="utf-8"))
+    return SRI_RE.sub(lambda m: m[1] + integrity + m[3], text)
 
 
 def git(root: Path, *args: str) -> bytes:
@@ -106,21 +124,30 @@ def prepare(root: Path) -> str:
     known = releases(root)
     if any(order(v) > order(version) for v in known):
         raise ValueError(f"{LIST} already has a later release than {version}")
-    if known.get(version, ("", False))[1]:
+    if version in known and known[version][2]:
         raise ValueError(f"{version} was withdrawn")
     js = with_version(root, version)
     listed = {**files(root / "public"), "texcret.js": sha384(js.encode())}
-    readme = URL_RE.sub(rf"\g<1>{version}\g<3>", (root / "README.md").read_text(encoding="utf-8"))
-    readme = SRI_RE.sub(lambda m: m[1] + listed["texcret.js"] + m[3], readme)
     manifest = (json.dumps({"version": version, "files": listed}, indent=1) + "\n").encode()
-    known[version] = (sha384(manifest), False)
+    known[version] = (sha384(manifest), listed["texcret.js"], False)
+    readme = readme_for(root, known)
     # nothing is written before everything above went well
     (root / "public/texcret.js").write_bytes(js.encode())
     (root / "README.md").write_bytes(readme.encode())
     (root / "public" / MANIFEST).write_bytes(manifest)
     (root / "public" / SIGNATURE).unlink(missing_ok=True)  # of another manifest
-    (root / LIST).write_text("".join(f"{v} {h}{' withdrawn' * w}\n" for v, (h, w) in known.items()), encoding="utf-8")
+    write_releases(root, known)
     return version
+
+
+def withdraw(root: Path, version: str) -> None:
+    known = releases(root)
+    if version not in known:
+        raise ValueError(f"{version} is not in {LIST}")
+    known[version] = (*known[version][:2], True)
+    readme = readme_for(root, known)
+    write_releases(root, known)
+    (root / "README.md").write_bytes(readme.encode())
 
 
 def dev(root: Path, version: str) -> None:
@@ -160,16 +187,18 @@ def check(root: Path) -> None:
     if not known:
         if not version.endswith("-dev"):
             raise ValueError(f"{version} is not in {LIST}: run prepare, or dev X.Y.Z")
-        if urls != {"X.Y.Z"} or sris != {"sha384-..."} or (root / "public" / MANIFEST).exists():
-            raise ValueError("the README or the manifest is of a release, but there is none")
+        if (root / "public" / MANIFEST).exists():
+            raise ValueError("there is a manifest of a release, but there is none")
+    if (urls, sris) != tuple({x} for x in for_readme(known)):
+        raise ValueError(f"the README's version or integrity is not that of {for_readme(known)[0]}")
+    if not known:
         return
-    last, (pinned, withdrawn) = list(known.items())[-1]
-    data = (root / "public" / MANIFEST).read_bytes()
-    if sha384(data) != pinned:
-        raise ValueError(f"public/{MANIFEST} is not the one {LIST} has for {last}")
-    if urls != {last} or sris != {json.loads(data)["files"]["texcret.js"]}:
-        raise ValueError(f"the README's version or integrity is not that of {last}")
-    verify(root, root / "public")
+    last, (pinned, js, withdrawn) = list(known.items())[-1]
+    if not withdrawn:
+        data = (root / "public" / MANIFEST).read_bytes()
+        if sha384(data) != pinned or json.loads(data)["files"]["texcret.js"] != js:
+            raise ValueError(f"public/{MANIFEST} is not the one {LIST} has for {last}")
+        verify(root, root / "public")  # a withdrawn one's key may be gone
     if version.endswith("-dev"):
         if order(version.removesuffix("-dev")) <= order(last):
             raise ValueError(f"{version} is not later than {last}")
@@ -191,7 +220,13 @@ def site(root: Path, out: Path) -> None:
         raise ValueError("public/v* would take the place of a release")
     with tempfile.TemporaryDirectory() as tmp:
         ready = {}
-        for version, (pinned, withdrawn) in releases(root).items():
+        known = releases(root)
+        for tag in git(root, "tag", "--list").decode().split():
+            if RELEASE_RE.fullmatch(tag) and tag not in known and git(root, "ls-tree", f"refs/tags/{tag}", f"public/{MANIFEST}"):
+                # the tag of a CLI-only release has an earlier one's manifest
+                if json.loads(git(root, "show", f"refs/tags/{tag}:public/{MANIFEST}"))["version"] == tag:
+                    raise ValueError(f"{tag} is a release, but not in {LIST}")
+        for version, (pinned, _, withdrawn) in known.items():
             if withdrawn:
                 print(f"{version} is withdrawn")
                 continue
@@ -223,12 +258,14 @@ def main(args) -> int:
             print("ok")
         elif len(args) == 2 and args[0] == "dev":
             dev(ROOT, args[1])
+        elif len(args) == 2 and args[0] == "withdraw":
+            withdraw(ROOT, args[1])
         elif len(args) == 2 and args[0] == "site":
             site(ROOT, Path(args[1]))
         else:
             print(__doc__)
             return 2
-    except (ValueError, OSError, KeyError, tarfile.TarError) as e:
+    except (ValueError, OSError, LookupError, TypeError, tarfile.TarError) as e:
         print(f"{type(e).__name__}: {e}", file=sys.stderr)
         return 1
     return 0
