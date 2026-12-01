@@ -311,6 +311,9 @@ file from the npm tarball (`npm pack <name>@<version>`) the same way, then updat
 `Texcret.VENDOR` (`openssl dgst -sha384 -binary <file> | base64`) and the upstream hash in
 `tests/js/passwords.test.mjs`.
 
+X-Wing (`public/vendor/noble-post-quantum-0.7.1/`) is bundled from pinned npm versions by
+`tools/vendor_xwing.sh`, and checked against the draft's test vectors like the Python one.
+
 Pages that embed `texcret.js` from another origin need it served with CORS (GitHub Pages does), and a
 Content-Security-Policy, if any, must allow `'wasm-unsafe-eval'` for Argon2id. Pages opened from
 `file://` can't load Argon2id; serve them over HTTP(S).

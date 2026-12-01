@@ -167,7 +167,7 @@ test("Argon2 is preloaded, the rest on first use; pinned, once each, next to tex
   await Texcret.loadPassword(await Texcret.genPassphrase());
   assert.ok(await Texcret.encrypt(Texcret.enc.encode("x"), "---"));
   assert.ok(await Texcret.encrypt(Texcret.enc.encode("y"), "---"));
-  assert.deepEqual(paths(page).sort(), Object.values(Texcret.VENDOR).map((v) => v.path).sort());
+  assert.deepEqual(paths(page).sort(), Object.entries(Texcret.VENDOR).filter(([n]) => n !== "xwing").map(([, v]) => v.path).sort());
   for (const s of page.added) {
     const v = Object.values(Texcret.VENDOR).find((x) => s.src.endsWith(x.path));
     assert.equal(s.integrity, v.integrity);

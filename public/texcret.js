@@ -73,6 +73,11 @@ window.Texcret = {
       integrity: "sha384-O9tqYGwThxQqe48zYQFALQOjanNWodDTC6bq+RMRP499ttEASg43Yw5ogkQS+A37",
       get: (e) => e.texcretWordlist,
     },
+    xwing: { // built by tools/vendor_xwing.sh
+      path: "vendor/noble-post-quantum-0.7.1/xwing.js",
+      integrity: "sha384-H0p2hwRixjUp82QKGYEt/ox5YDTfnFn+uSjT12tXrv+ZkcC+p5ukdVJK+Eh2V9uV",
+      get: (e) => e.noble && e.noble.xwing,
+    },
   },
   // Where vendor/ lives; set it when texcret.js is a module or bundled (no document.currentScript).
   // A URL, relative to the page, ending in "/" (or of a file next to vendor/).
