@@ -33,3 +33,13 @@
   args: [
     # "--origin", "https://aleksandr.vin",
   ]
+- id: texcret-recipients
+  name: texcret encryptor (public keys)
+  description: >
+    Encrypts modified text files for the public keys in recipients.txt before commit. Needs nothing secret.
+  entry: texcret texcret --in-file
+  language: system
+  pass_filenames: true
+  types: [text]
+  stages: [pre-commit]
+  args: ["--recipients", "recipients.txt"]

@@ -182,7 +182,8 @@ every block of that document fail.
 
 A file can hold several documents. A writer that has only public keys can't change an existing header
 (its tag needs the document key), so `texcret texcret --recipients` puts new blocks in a document of
-their own.
+their own. Writers must not add blocks to a header they opened only with an X-Wing key: anyone with the
+public keys can make such a header, and knows its document key.
 
 Not detected:
 

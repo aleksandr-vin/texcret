@@ -58,7 +58,7 @@ def test_adding_a_block_reuses_the_header(tmp_path):
 
 def test_header_that_does_not_open_blocks_adding(tmp_path):
     one = texcret(tmp_path, tb("one"))
-    with pytest.raises(ValueError, match="none of the loaded secrets"):
+    with pytest.raises(ValueError, match="none of the loaded"):
         texcret(tmp_path, one + tb("two"), passwords=["some other password"])
 
 

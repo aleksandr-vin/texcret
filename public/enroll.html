@@ -30,24 +30,31 @@ correct browsers.</p>
     Texcret.log = log;
     Texcret.setRPName("Tex(t Se)cret");
 
-    async function show(publicKey) {
-      if (publicKey) {
-        const id = Texcret.hex(await Texcret.keyId(publicKey));
-        $("#key").value = (await Texcret.publicKeyText(publicKey)) + " " + ($("#user-name").value.trim() || "texcret");
-        $("#key-id").textContent = "key ID " + id;
+    // run() gives the public key, or undefined if it was cancelled or failed
+    async function enroll(run) {
+      const buttons = [$("#register"), $("#authenticate")];
+      $("#key").value = $("#key-id").textContent = ""; // never leave another credential's key here
+      $("#copy").disabled = true;
+      for (const b of buttons) b.disabled = true;
+      try {
+        const publicKey = await run();
+        if (!publicKey) return;
+        const label = $("#user-name").value.replace(/[^\p{L}\p{N}\p{P} ]/gu, "").replace(/#/g, "").trim() || "texcret";
+        $("#key").value = `${await Texcret.publicKeyText(publicKey)} ${label}`;
+        $("#key-id").textContent = "key ID " + Texcret.hex(await Texcret.keyId(publicKey));
         $("#copy").disabled = false;
+      } finally {
+        Texcret.cleanSecrets(); // nothing secret is needed any more
+        for (const b of buttons) b.disabled = false;
       }
-      Texcret.cleanSecrets(); // nothing secret is needed any more
     }
 
-    $("#register").onclick = async () => {
+    $("#register").onclick = () => enroll(() => {
       const name = $("#user-name").value.trim() || "texcret";
       Texcret.setUser(name, name);
-      await show(await Texcret.registerPrfCredential(null, { kem: true, exact: true }));
-    };
-    $("#authenticate").onclick = async () => {
-      await show(await Texcret.authenticate(null, { kem: true, exact: true, legacy: false }));
-    };
+      return Texcret.registerPrfCredential(null, { kem: true, exact: true });
+    });
+    $("#authenticate").onclick = () => enroll(() => Texcret.authenticate(null, { kem: true, exact: true, legacy: false }));
     $("#copy").onclick = () => navigator.clipboard.writeText($("#key").value);
     Texcret.preload(["xwing"]);
   }

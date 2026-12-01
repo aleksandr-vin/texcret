@@ -226,10 +226,16 @@ def read_security_key(
                 say(f"Warning: {len(todo) - room} epoch(s) skipped; at most {MAX_EPOCHS} are read at once.")
                 todo = todo[:room]
         if kem:
-            seeds = _evaluate(client, rp_id, kem_salts())
-            if not seeds:
+            try:
+                seeds = _evaluate(client, rp_id, kem_salts())
+            except Exception as e:
+                if not keys:
+                    raise
+                say(f"Warning: X-Wing key not read ({_explain(e)}); going on with the epoch keys.")
+                seeds = []
+            if not seeds and not keys:
                 raise PrfError(NO_PRF)
-            kem_keys = [v3.KemKey(s) for _, *pair in seeds for s in pair]
+            kem_keys = [v3.KemKey(s, read_only=twice) for _, *pair in seeds for s, twice in zip(pair, (False, True))]
     except PrfError:
         raise
     except Exception as e:  # fido2 and the OS raise many types, and none should end in a traceback

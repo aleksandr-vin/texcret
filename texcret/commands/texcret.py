@@ -20,17 +20,6 @@ def opens(header: v3.DocHeader, password: str) -> bool:
         return False
 
 
-def reusable(header: v3.DocHeader, public_ids: t.Set[bytes], epoch: t.Optional[int], secrets, pws) -> bool:
-    if {r.epoch for r in header.recipients if r.epoch is not None} - {epoch}:
-        return False
-    if {r.key_id for r in header.recipients if r.key_id} != public_ids:
-        return False
-    try:
-        return v3.unlock_doc(header, secrets, pws) is not None
-    except v3.FormatError:
-        return False
-
-
 def process_texcret_blocks(
     in_path: Path,
     out_path: Path,
@@ -63,9 +52,9 @@ def process_texcret_blocks(
     storage_secrets, which otherwise only open an existing header). before_new runs
     before new recipients are made. With an epoch, a header for another one is refused.
 
-    When write_secrets has public keys (--recipients), an existing header is reused only if
-    it opens and is for exactly those keys. Otherwise the new blocks get a header of their
-    own: a writer without secrets can't change an existing one.
+    When write_secrets has public keys (--recipients), the new blocks always get a header of
+    their own. And X-Wing keys never open a header for writing: anyone with the public keys can
+    make a header that opens, knows its document key, and would read what is added to it.
     """
     if write_secrets is None:
         write_secrets = storage_secrets
@@ -79,19 +68,18 @@ def process_texcret_blocks(
     if not per_block:
         headers = [f for f in blocks.scan(text) if f.is_header]
         distinct = {f.blob for f in headers}
-        public_ids = {s.id for s in write_secrets if isinstance(s, v3.PublicKey)}
-        if public_ids:
-            headers = [f for f in headers if reusable(f.obj, public_ids, epoch, storage_secrets, used_passwords)]
-            distinct = {f.blob for f in headers[:1]}
+        if any(isinstance(s, v3.PublicKey) for s in write_secrets):
+            headers, distinct = [], set()
         if len(distinct) > 1:
             raise ValueError(f"{in_path} has {len(distinct)} different document headers; use --per-block (or --recipients)")
         if headers:
             old_header = headers[0]
-            doc = v3.unlock_doc(old_header.obj, storage_secrets, used_passwords)
+            opening = [s for s in storage_secrets if not isinstance(s, v3.KemKey)]
+            doc = v3.unlock_doc(old_header.obj, opening, used_passwords)
             if doc is None:
                 raise ValueError(
-                    f"{in_path} has a document header none of the loaded secrets/passwords opens; "
-                    "detexcret it first or use --per-block"
+                    f"{in_path} has a document header none of the loaded epoch keys, secrets or passwords opens; "
+                    "use --recipients (new blocks get their own header) or --per-block, or detexcret it first"
                 )
             supported = sum(r.supported for r in old_header.obj.recipients)
             if supported != n_recips:
@@ -116,7 +104,15 @@ def process_texcret_blocks(
                     "will NOT open the new blocks. To add them, detexcret the file and texcret it again.",
                     fg="red",
                 )
-            check_passwords([p for p in used_passwords if opens(old_header.obj, p)])
+            opening_pws = [p for p in used_passwords if opens(old_header.obj, p)]
+            if len(opening_pws) < len(used_passwords):
+                typer.secho(
+                    f"WARNING: {len(used_passwords) - len(opening_pws)} loaded password(s) are not in {in_path}'s "
+                    "document header and will NOT open the new blocks. To add them, detexcret the file and "
+                    "texcret it again.",
+                    fg="red",
+                )
+            check_passwords(opening_pws)
             if any(isinstance(r.kdf, v3.Pbkdf2) for r in old_header.obj.recipients):
                 typer.secho(
                     f"WARNING: {in_path}'s document header has a PBKDF2 password recipient from before Argon2id. "
@@ -206,8 +202,14 @@ def texcret(
         None,
         "--recipients",
         exists=True,
+        dir_okay=False,
         readable=True,
         help="File of public keys to encrypt for. Alone, it needs no stored secrets, password or security key",
+    ),
+    recipients_fingerprint: str = typer.Option(
+        None,
+        "--recipients-fingerprint",
+        help="Refuse to encrypt unless the --recipients keys have this fingerprint (printed when encrypting)",
     ),
     allow_weak_password: bool = typer.Option(
         False, "--allow-weak-password", help="Encrypt even for passwords that fail the strength (or --hibp) check; loud warning"
@@ -232,17 +234,16 @@ def texcret(
         return
 
     try:
-        public_keys = recipients.load(recipients_file) if recipients_file else []
+        public_keys = recipients.prepare(recipients_file, recipients_fingerprint, typer.echo)
     except ValueError as e:
         typer.secho(str(e), fg="red")
         raise typer.Exit(11) from None
 
     # an existing header may need other epochs than the current one to open
     epochs: prf.Epochs = {epoch: None}
-    kem = False
     if security_key:
         headers = [f.blob for p in action_paths for f in blocks.scan(p.read_text(encoding="utf-8")) if f.is_header]
-        epochs, kem = {**prf.epochs_in(headers), epoch: None}, prf.needs_kem(headers)
+        epochs = {**prf.epochs_in(headers), epoch: None}
     storage_secrets, used_passwords = [], []
     if not recipients.alone(recipients_file, password, security_key):
         (storage_secrets, used_passwords) = prep_secrets(
@@ -254,7 +255,6 @@ def texcret(
             reset_external_cache=reset_external_cache,
             security_key=security_key,
             epochs=epochs,
-            kem=kem,
         )
     write_secrets = prf.writers(storage_secrets, epoch) + public_keys
 

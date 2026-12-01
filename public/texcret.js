@@ -39,6 +39,8 @@ window.Texcret = {
   epoch: 1, // the epoch encrypt() uses
   MAX_EPOCHS: 8, // at most this many epochs per page (one per touch)
   _dropped: new Set(), // credential hashes whose keys were removed when the page was hidden
+  _kemDropped: false, // X-Wing keys were removed when the page was hidden
+  _drops: 0, // counts drops, so that a drop during a load isn't missed
   _prfIds: new Map(), // credential hash -> raw id, of PRF credentials seen on this page
   _dialogs: 0, // our own WebAuthn dialogs that are open
   _busy: 0, // decretex() is using document keys
@@ -252,9 +254,11 @@ window.Texcret = {
   },
 
   dropPrfKeys() {
+    this._drops++;
     if (!this._busy) this._docs = new Map();
     if (this._prfKeys.length + this._kemKeys.length === 0) return;
     for (const k of this._prfKeys) this._dropped.add(this.hex(k.credHash));
+    if (this._kemKeys.length) this._kemDropped = true;
     this._forgetPrfKeys();
     this.log("🔐 PRF keys removed (the page was hidden). Authenticate again to go on.");
   },
@@ -269,6 +273,7 @@ window.Texcret = {
 
   cleanSecrets() {
     this._dropped.clear();
+    this._kemDropped = false;
     if (this._loaded() > 0 || this._docs.size > 0) {
       this._secretsB64 = [];
       this._forgetPrfKeys();
@@ -343,9 +348,10 @@ window.Texcret = {
 
   // Takes the seed over (zeroed when forgotten).
   async _addKemKey(seed) {
-    const xwing = await this._vendor("xwing");
-    const { publicKey } = xwing.keygen(seed);
+    const { publicKey, secretKey } = (await this._vendor("xwing")).keygen(seed);
+    secretKey.fill(0); // a copy of the seed
     const id = this.hex(await this.keyId(publicKey));
+    this._kemDropped = false;
     this._kemKeys = [...this._kemKeys.filter((k) => k.id !== id), { id, seed, publicKey }];
     return publicKey;
   },
@@ -457,7 +463,8 @@ window.Texcret = {
       failed = true;
       this.log("❌ Authentication failed:", e.message); console.error(e);
     }
-    const hidden = () => typeof document !== "undefined" && document.hidden;
+    const drops = this._drops;
+    const hidden = () => (typeof document !== "undefined" && document.hidden) || this._drops !== drops;
     let inFront = !hidden();
     for (const [hash, epoch, raw, alt] of got) {
       const [k, a] = [raw, alt].map((b) => b && new Uint8Array(b));
@@ -466,6 +473,7 @@ window.Texcret = {
           if (a) await this._addKemKey(a); // the key a double-hashing browser enrolled
           kemPublicKey = await this._addKemKey(k);
         } catch (e) {
+          for (const b of [k, a]) if (b) b.fill(0);
           this.log("❌ X-Wing key not loaded:", e.message);
         }
       } else if (inFront) await this._addPrfKey(hash, epoch, k, keepRaw, a);
@@ -473,8 +481,10 @@ window.Texcret = {
     }
     if (got.length && hidden()) { // also when it was hidden while the keys were being added
       inFront = false;
+      kemPublicKey = undefined;
       this.dropPrfKeys();
-      this._dropped.add(this.hex(credHash));
+      if (got.some((g) => g[1] !== "kem")) this._dropped.add(this.hex(credHash));
+      if (got.some((g) => g[1] === "kem")) this._kemDropped = true;
     }
     if (got.length && !inFront) this.log("🔐 PRF keys discarded (the page is hidden). Authenticate again to go on.");
     else if (got.length) {
@@ -1180,7 +1190,7 @@ window.Texcret = {
         this.log("❌ No secrets loaded. Can't decretex.");
         return;
       }
-    } else if (this._prfKeys.length || this._dropped.size) {
+    } else if (this._prfKeys.length || this._dropped.size || this._kemDropped) {
       // keys removed when the page was hidden, or epochs this credential has on the page but not loaded
       const ids = new Set(this._prfKeys.map((k) => this.hex(k.credHash)));
       const missing = new Map([...epochs].filter(([e, users]) =>

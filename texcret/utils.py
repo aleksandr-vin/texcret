@@ -295,6 +295,12 @@ def prep_secrets(
     storage_secrets = list(dict.fromkeys(storage_secrets))
     used_passwords = storage.get("passwords", [])
 
+    if pwds and storage == {} and not use_arg_passwords:
+        typer.secho(
+            "WARNING: the given password(s) opened nothing and are not used as recipients "
+            "(--arg-passwords makes them recipients).",
+            fg="yellow",
+        )
     if use_arg_passwords:
         used_passwords = list(dict.fromkeys(used_passwords + pwds))
     else:

@@ -30,8 +30,14 @@ def encrypt(
         None,
         "--recipients",
         exists=True,
+        dir_okay=False,
         readable=True,
         help="File of public keys to encrypt for. Alone, it needs no stored secrets, password or security key",
+    ),
+    recipients_fingerprint: str = typer.Option(
+        None,
+        "--recipients-fingerprint",
+        help="Refuse to encrypt unless the --recipients keys have this fingerprint (printed when encrypting)",
     ),
     allow_weak_password: bool = typer.Option(
         False, "--allow-weak-password", help="Encrypt even for passwords that fail the strength (or --hibp) check; loud warning"
@@ -42,7 +48,7 @@ def encrypt(
 ):
     """Encrypt files."""
     try:
-        public_keys = recipients.load(recipients_file) if recipients_file else []
+        public_keys = recipients.prepare(recipients_file, recipients_fingerprint, typer.echo)
     except ValueError as e:
         typer.secho(str(e), fg="red")
         raise typer.Exit(11) from None

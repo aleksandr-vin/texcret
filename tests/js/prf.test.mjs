@@ -580,10 +580,72 @@ test("X-Wing seeds are zeroed and dropped when the page is hidden, and are never
 test("recipients for other keys aren't decapsulated", async () => {
   const v = vectorsV3.vectors.find((x) => x.id === "sealed-xwing-mixed");
   const { Texcret } = loadTexcret();
-  await useCredentials(Texcret, v.credentials.slice(1, 3).filter((c) => c.type === "xwing"));
   const real = await Texcret._vendor("xwing");
   let n = 0;
   Texcret._vendorLoads.xwing = { promise: Promise.resolve({ ...real, decapsulate: (...a) => { n++; return real.decapsulate(...a); } }) };
-  await Texcret.decrypt(b64ToU8(v.blob_b64));
-  assert.ok(n <= 1);
+  const xw = v.credentials.filter((c) => c.type === "xwing");
+  await useCredentials(Texcret, [xw[1]]); // the second of two X-Wing recipients
+  assert.ok(await Texcret.decrypt(b64ToU8(v.blob_b64)));
+  assert.equal(n, 1);
+  Texcret.cleanSecrets();
+  await Texcret._addKemKey(new Uint8Array(32).fill(3)); // nobody's
+  assert.equal(await Texcret.decrypt(b64ToU8(v.blob_b64)), undefined);
+  assert.equal(n, 1);
+});
+
+test("an X-Wing key dropped with the page is asked for again, and doesn't block encrypting", async () => {
+  const { Texcret: T, publicKey } = await enroll(fakeAuthenticator([{ id: "a", prf: true }]));
+  const out = T.b64(await sealForPublicKey(T, publicKey, "again"));
+  const document = pageDoc();
+  const auth = fakeAuthenticator([{ id: "a", prf: true }]);
+  const { Texcret } = load(auth, { document, setTimeout });
+  await Texcret.loadPassword(await Texcret.genPassphrase());
+  await Texcret.authenticate(null, { kem: true, exact: true });
+  document.hide();
+  document.show();
+  assert.ok(await Texcret.encrypt(Texcret.enc.encode("x"), "---"), "X-Wing keys never encrypt");
+  const node = { nodeValue: out, parentElement: { style: {} } };
+  await Texcret.decretex([node]);
+  assert.equal(node.nodeValue, "again");
+});
+
+test("a kem-only sign-in that ends hidden doesn't block encrypting either", async () => {
+  const document = pageDoc();
+  const auth = fakeAuthenticator([{ id: "a", prf: true }]);
+  const real = auth.navigator.credentials.get;
+  auth.navigator.credentials.get = async (o) => { document.hide(); return real(o); };
+  const { Texcret } = load(auth, { document, setTimeout });
+  await Texcret.loadPassword(await Texcret.genPassphrase());
+  assert.equal(await Texcret.authenticate(null, { kem: true, exact: true }), undefined);
+  assert.equal(Texcret._kemKeys.length, 0);
+  document.show();
+  assert.ok(await Texcret.encrypt(Texcret.enc.encode("x"), "---"));
+});
+
+test("hiding the page while the X-Wing code loads leaves no seed behind", async () => {
+  const document = pageDoc();
+  const { Texcret } = load(fakeAuthenticator([{ id: "a", prf: true }]), { document, setTimeout });
+  const loaded = Texcret._vendorLoads.xwing.promise;
+  Texcret._vendorLoads.xwing = { promise: new Promise((r) => setTimeout(() => { document.hide(); document.show(); r(loaded); }, 20)) };
+  await Texcret.authenticate(null, { kem: true, exact: true });
+  assert.equal(Texcret._kemKeys.length, 0);
+});
+
+test("seeds are zeroed when the X-Wing code can't load", async () => {
+  const auth = fakeAuthenticator([{ id: "a", prf: true }]);
+  const results = [];
+  const real = auth.navigator.credentials.get;
+  auth.navigator.credentials.get = async (o) => {
+    const a = await real(o);
+    const ext = a.getClientExtensionResults();
+    results.push(...Object.values(ext.prf.results));
+    return a;
+  };
+  const { Texcret, logs } = load(auth);
+  Texcret._vendorLoads.xwing = { promise: Promise.reject(new Error("blocked")) };
+  Texcret._vendorLoads.xwing.promise.catch(() => {});
+  await Texcret.authenticate(null, { kem: true, exact: true });
+  assert.ok(logs.some((l) => l.includes("X-Wing key not loaded: blocked")));
+  assert.equal(results.length, 2);
+  assert.ok(results.every((b) => new Uint8Array(b).every((x) => x === 0)));
 });

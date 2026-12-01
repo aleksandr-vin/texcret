@@ -162,6 +162,11 @@ try {
   assert.match(line, /^texcret1pq[A-Za-z0-9_-]+ texcret$/);
   await open("/enroll.html");
   const again = await run(`await document.querySelector("#authenticate").onclick(); return document.querySelector("#key").value;`);
+  const cancelled = await run(`
+    navigator.credentials.get = async () => { throw new Error("cancelled"); };
+    await document.querySelector("#authenticate").onclick();
+    return [document.querySelector("#key").value, document.querySelector("#copy").disabled];`);
+  assert.deepEqual(cancelled, ["", true], "no stale key after a cancelled sign-in");
   const work = mkdtempSync(join(tmpdir(), "texcret-cli-"));
   try {
     writeFileSync(join(work, "recipients.txt"), `${line}\n${again}\n`);

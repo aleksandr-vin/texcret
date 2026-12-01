@@ -9,10 +9,12 @@ import hashlib
 import os
 import typing as t
 
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey, MLKEM768PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 
 DRAFT = "draft-connolly-cfrg-xwing-kem-11"
+NO_MLKEM = "this build of the cryptography package has no ML-KEM (it needs OpenSSL 3.5 or newer)"
 SEED_LEN, PK_LEN, CT_LEN, SS_LEN = 32, 1216, 1120, 32
 _PK_M, _CT_M = 1184, 1088
 _LABEL = bytes.fromhex("5c2e2f2f5e5c")  # \.//^\
@@ -22,7 +24,10 @@ def _expand(seed: bytes) -> t.Tuple[MLKEM768PrivateKey, X25519PrivateKey]:
     if len(seed) != SEED_LEN:
         raise ValueError("an X-Wing secret key is 32 bytes")
     e = hashlib.shake_256(seed).digest(96)
-    return MLKEM768PrivateKey.from_seed_bytes(e[:64]), X25519PrivateKey.from_private_bytes(e[64:])
+    try:
+        return MLKEM768PrivateKey.from_seed_bytes(e[:64]), X25519PrivateKey.from_private_bytes(e[64:])
+    except UnsupportedAlgorithm:
+        raise ValueError(NO_MLKEM) from None
 
 
 def _combine(ss_m: bytes, ss_x: bytes, ct_x: bytes, pk_x: bytes) -> bytes:
@@ -46,7 +51,10 @@ def encapsulate(pk: bytes) -> t.Tuple[bytes, bytes]:
     if len(pk) != PK_LEN:
         raise ValueError("an X-Wing public key is 1216 bytes")
     pk_m, pk_x = pk[:_PK_M], pk[_PK_M:]
-    ss_m, ct_m = MLKEM768PublicKey.from_public_bytes(pk_m).encapsulate()
+    try:
+        ss_m, ct_m = MLKEM768PublicKey.from_public_bytes(pk_m).encapsulate()
+    except UnsupportedAlgorithm:
+        raise ValueError(NO_MLKEM) from None
     ek = X25519PrivateKey.from_private_bytes(os.urandom(32))
     ct_x = ek.public_key().public_bytes_raw()
     ss_x = ek.exchange(X25519PublicKey.from_public_bytes(pk_x))

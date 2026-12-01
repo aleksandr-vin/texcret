@@ -123,6 +123,7 @@ class KemKey:
     """An X-Wing secret key (32-byte seed, derived from a credential's PRF); it only opens."""
 
     seed: bytes = field(repr=False)
+    read_only: bool = field(default=False, compare=False)  # twice-hashed, see PrfKey
     id: bytes = field(init=False, compare=False)
 
     def __post_init__(self) -> None:

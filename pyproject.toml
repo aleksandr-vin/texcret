@@ -6,7 +6,8 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "argon2-cffi>=25.1.0",
-    "cryptography>=48.0.1",
+    "cryptography>=48.0.1; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "cryptography>=48.0.1,<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",  # last with Intel Mac wheels
     "fastapi>=0.120.0",
     "fido2[pcsc]>=2.0.0",
     "rich>=14.2.0",

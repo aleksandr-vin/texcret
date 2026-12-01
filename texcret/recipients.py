@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import typing as t
+import unicodedata
 from pathlib import Path
 
 from . import v3, xwing
@@ -34,9 +35,20 @@ def parse(text: str, label: str = "") -> v3.PublicKey:
 
 
 def load(path: Path) -> t.List[v3.PublicKey]:
-    """One key per line, then an optional label; # starts a comment. ValueError names the line."""
+    """One key per line, then an optional label; # starts a comment. ValueError names the line.
+
+    Lines end with LF (or CRLF) only. Any other control or line-separator character is refused: some
+    tools show it as a line break and some don't, so a key could hide in what looks like a comment.
+    """
+    try:
+        content = path.read_bytes().decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as e:
+        raise ValueError(f"{path}: can't be read ({type(e).__name__})") from None
     keys: t.Dict[v3.PublicKey, None] = {}
-    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+    for n, line in enumerate(content.split("\n"), start=1):
+        line = line.removesuffix("\r")
+        if any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") and c != "\t" for c in line):
+            raise ValueError(f"{path}:{n}: control or invisible character")
         text, _, comment = line.partition("#")
         fields = text.split(None, 1)
         if not fields:
@@ -49,6 +61,30 @@ def load(path: Path) -> t.List[v3.PublicKey]:
     if not keys:
         raise ValueError(f"{path}: no recipients")
     return list(keys)
+
+
+def fingerprint(keys: t.Iterable[v3.PublicKey]) -> str:
+    """SHA-256 (hex) of the set of keys: order, labels, comments and repeated lines don't matter."""
+    digests = sorted({hashlib.sha256(k.key).digest() for k in keys})
+    return hashlib.sha256(b"texcret/recipients/v1" + b"".join(digests)).hexdigest()
+
+
+def prepare(
+    path: t.Optional[Path], expected: t.Optional[str], echo: t.Callable[[str], None]
+) -> t.List[v3.PublicKey]:
+    """Load a recipients file, say who is in it, and refuse (ValueError) if its fingerprint isn't `expected`."""
+    if expected is not None and path is None:
+        raise ValueError("--recipients-fingerprint needs --recipients")
+    if path is None:
+        return []
+    keys = load(path)
+    for k in keys:
+        echo(f"Recipient {k.id.hex()} {k.label}".rstrip())
+    actual = fingerprint(keys)
+    echo(f"Recipients fingerprint: {actual}")
+    if expected is not None and expected.strip().lower() != actual:
+        raise ValueError(f"{path}: the recipients fingerprint is not the expected {expected.strip()}; not encrypting")
+    return keys
 
 
 def alone(recipients_file: t.Optional[Path], password, security_key: bool) -> bool:
