@@ -206,7 +206,8 @@ X-Wing (post-quantum ML-KEM-768 combined with X25519), derived from the credenti
 isn't stored, and the bridge page doesn't send it.
 
 - The site's pages (`index.html`, `demo.html`) encrypt for public keys too: paste the lines of a
-  `recipients.txt`, or choose the file. It is read by the same rules, and shows the same fingerprint. Whatever else
+  `recipients.txt`, or choose the file. It is read by the same rules, and shows the same fingerprint (a browser turns a lone CR that is
+  pasted into a new line, so there it is not refused as in a file, but listed as what it is). Whatever else
   is loaded on the page (PRF keys, passwords) also becomes a recipient; with nothing loaded, only the public keys.
   "Load X-Wing key" (one touch) or Authenticate loads the key that decrypts, and a whole encrypted Markdown file
   can be pasted as ciphertext.

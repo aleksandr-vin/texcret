@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { loadTexcret, vectorsV3, useCredentials, b64ToU8, hexToU8, u8ToB64 } from "./harness.mjs";
+import { loadTexcret, vectors as vectorsV2, vectorsV3, useCredential, useCredentials, b64ToU8, hexToU8, u8ToB64 } from "./harness.mjs";
 
 const shared = JSON.parse(readFileSync(new URL("../vectors/recipients.json", import.meta.url), "utf8"));
 
@@ -106,7 +106,7 @@ test("a whole Markdown file opens in place, header first, also when it comes las
   const { Texcret: other } = loadTexcret();
   await useCredentials(other, doc.credentials);
   const raw = [...doc.blocks.map((b) => b.blob_b64), doc.header_b64].join("\n\n");
-  assert.equal(await other.decryptText(raw), `${one}\n\n${two}\n\n`); // only the header is gone
+  assert.equal(await other.decryptText(raw), `${one}\n\n${two}\n\n`); // only the header, and the space after it, is gone
 });
 
 test("one texcret alone gives exactly its text", async () => {
@@ -182,12 +182,13 @@ test("the box says who is in it, and gives what is in it now", async () => {
   assert.match(ui.output.textContent, /❌ line 2: not a texcret public key/);
 });
 
-test("a chosen file fills the box, and a bad one empties it", async () => {
+test("a chosen file fills the box, and a bad one refuses until something else is in", async () => {
   const [a, b] = await owners();
   const { Texcret } = loadTexcret({ globals: timers });
   const ui = box(Texcret);
   await ui.choose(`\ufeff${a} alice\r\n`);
   assert.equal((await ui.read()).length, 1);
+  await wait(50);
   assert.match(ui.output.textContent, /1 recipient/);
   for (const [content, size, msg] of [
     [`# old\r${b}\n${a}\n`, 1, /line 1: control/], // a box would turn the CR into a new line
@@ -197,8 +198,15 @@ test("a chosen file fills the box, and a bad one empties it", async () => {
     await ui.choose(content, "bad.txt", size);
     assert.match(ui.output.textContent, msg);
     assert.match(ui.output.textContent, /bad\.txt/);
-    assert.deepEqual(await ui.read(), []);
+    assert.equal(ui.text.value, "");
+    await assert.rejects(ui.read(), msg);
+    await assert.rejects(ui.read(), /bad\.txt/); // and again
   }
+  await ui.choose(b);
+  assert.equal((await ui.read()).length, 1);
+  await ui.choose("oops");
+  ui.text.oninput(); // emptied, or typed in
+  assert.deepEqual(await ui.read(), []);
 });
 
 test("a slow answer about older text is not shown", async () => {
@@ -220,4 +228,159 @@ test("a slow answer about older text is not shown", async () => {
   assert.equal(ui.output.textContent, "");
   await wait(500);
   assert.ok(ui.output.textContent.includes((await real(b))[0].id));
+});
+
+test("encrypting waits for a file that is still being read; typing meanwhile wins", async () => {
+  const [a, b] = await owners();
+  const { Texcret } = loadTexcret({ globals: timers });
+  const ui = box(Texcret);
+  const slow = (content) => {
+    let go;
+    const gate = new Promise((r) => { go = r; });
+    ui.file.files = [{ name: "r.txt", size: 1, arrayBuffer: async () => { await gate; return new TextEncoder().encode(content).buffer; } }];
+    ui.file.onchange();
+    return go;
+  };
+  let go = slow(a);
+  const reading = ui.read();
+  go();
+  assert.equal((await reading).length, 1);
+  for (const content of [a, "oops"]) {
+    go = slow(content);
+    ui.text.value = b;
+    ui.text.oninput();
+    go();
+    await wait(20);
+    assert.equal((await ui.read())[0].id, (await Texcret.parsePublicKey(b)).id);
+    assert.equal(ui.text.value, b);
+  }
+});
+
+test("encrypt() says who the keys are, whatever the caller says", async () => {
+  const [a] = await owners();
+  const { Texcret, logs } = loadTexcret();
+  const [r] = await Texcret.parseRecipients(`${a} x" (verified) "y`);
+  assert.ok(await Texcret.encrypt(pt, "n", { recipients: [{ ...r, id: "spoofed" }] }));
+  assert.ok(logs.includes(`Recipient ${r.id} "x' (verified) 'y"`), logs.join("\n"));
+  assert.ok(logs.includes(`Recipients fingerprint: ${await Texcret.recipientsFingerprint([r])}`));
+  assert.ok(logs.some((l) => l.includes("0 loaded PRF key(s), 0 loaded password(s)")));
+  assert.ok(await Texcret.encrypt(pt, "n", { recipients: [{ publicKey: r.publicKey }] }), "no label");
+});
+
+test("the X-Wing key of another credential is named", async () => {
+  const [a] = await owners();
+  const { Texcret, logs } = loadTexcret();
+  const recipients = await Texcret.parseRecipients(a);
+  const ct = await Texcret.encrypt(pt, "n", { recipients });
+  await Texcret._addKemKey(seeds[1].slice());
+  assert.equal(await Texcret.decrypt(ct), undefined);
+  assert.ok(logs.some((l) => l.includes(recipients[0].id) && l.includes(Texcret._kemKeys[0].id)), logs.join("\n"));
+});
+
+const DOC = async (globals) => {
+  const r = loadTexcret({ globals });
+  await useCredentials(r.Texcret, doc.credentials);
+  return r;
+};
+const damaged = (b64) => { const u8 = b64ToU8(b64); u8[u8.length - 1] ^= 1; return u8ToB64(u8); };
+
+test("one pasted text doesn't affect another", async () => {
+  const { Texcret } = await DOC();
+  assert.equal(await Texcret.decryptText(damaged(doc.header_b64)), undefined);
+  assert.ok(await Texcret.decryptText(doc.markdown), "a damaged copy of its header must not stay in conflict");
+  assert.equal(await Texcret.decryptText(doc.blocks[0].blob_b64), undefined, "its header is not in this text");
+  assert.equal(Texcret._docs.size, 0, "no document key outlives the text (or a hidden page)");
+});
+
+test("a header stays while something left may need it", async () => {
+  const [one, two] = doc.blocks.map((b) => b.blob_b64);
+  const { Texcret } = await DOC();
+  const bad = damaged(two);
+  assert.equal(await Texcret.decryptText([doc.header_b64, one, bad].join("\n\n")), [doc.header_b64, text(doc.blocks[0]), bad].join("\n\n"));
+  const cut = two.slice(0, 41); // not even base64
+  assert.ok((await Texcret.decryptText([doc.header_b64, one, cut].join("\n\n"))).startsWith(doc.header_b64));
+  assert.equal(await Texcret.decryptText([doc.header_b64, damaged(doc.header_b64), one].join("\n\n")), undefined, "in conflict");
+});
+
+test("a header alone gives nothing, and missing blocks are said", async () => {
+  const { Texcret, logs } = await DOC();
+  assert.equal(await Texcret.decryptText(doc.header_b64), undefined);
+  assert.ok(logs.some((l) => /only a document header/.test(l)));
+  assert.equal(await Texcret.decryptText(`${doc.header_b64}\n\n${doc.blocks[1].blob_b64}`), text(doc.blocks[1]));
+  assert.match(logs.at(-1), /1 block\(s\) listed .* missing from the text/);
+});
+
+test("words after a texcret, spellings of the markers, and wrapped lines", async () => {
+  const [a] = await owners();
+  const { Texcret } = loadTexcret();
+  const recipients = await Texcret.parseRecipients(a);
+  await Texcret._addKemKey(seeds[0].slice());
+  for (const n of [1, 2, 3, 40, 60]) { // with and without padding
+    const ct = Texcret.b64(await Texcret.encrypt(new Uint8Array(n).fill(120), "n", { recipients }));
+    const x = "x".repeat(n), wrapped = ct.replace(/.{76}/g, "$&\n").trim();
+    for (const t of [ct, wrapped, wrapped.replace(/\n/g, "\r\n"), wrapped.replace(/\n/g, " ")]) {
+      assert.equal(await Texcret.decryptText(t), x);
+      assert.equal(await Texcret.decryptText(`${t}\n\nEND OF FILE`), `${x}\n\nEND OF FILE`);
+      assert.equal(await Texcret.decryptText(`${t}\n\n${t}`), `${x}\n\n${x}`);
+    }
+    assert.equal(await Texcret.decryptText(`${ct}\nEND OF FILE`), `${x}\nEND OF FILE`);
+    assert.equal(await Texcret.decryptText(`Intro [Texcret start]: # \n[ texcret START ] :  #\n${wrapped}\n\n[TEXCRET end]: #\nend`),
+      `Intro [Texcret start]: # \n${x}\nend`);
+  }
+});
+
+test("bytes that are not text stay encrypted, and a BOM stays", async () => {
+  const [a] = await owners();
+  const { Texcret, logs } = loadTexcret();
+  const recipients = await Texcret.parseRecipients(a);
+  await Texcret._addKemKey(seeds[0].slice());
+  const seal = async (u8) => Texcret.b64(await Texcret.encrypt(u8, "n", { recipients }));
+  const bin = await seal(new Uint8Array([0xff, 0xfe]));
+  assert.equal(await Texcret.decryptText(bin), undefined);
+  assert.ok(logs.some((l) => /not text/.test(l)));
+  assert.equal(await Texcret.decryptText(await seal(Texcret.enc.encode("\ufeffx"))), "\ufeffx");
+});
+
+test("v2 texcrets in a pasted text", async () => {
+  const { Texcret } = loadTexcret();
+  const v = vectorsV2.vectors.find((x) => x.id === "text-password");
+  useCredential(Texcret, v.recipients[0]);
+  assert.equal(await Texcret.decryptText(`a\n\n${v.blob_b64_pretty}\n\nb`), `a\n\n${text(v)}\n\nb`);
+});
+
+test("finding texcrets is not slow on hostile text", () => {
+  const { Texcret } = loadTexcret();
+  const start = Date.now();
+  for (const t of ["[Texcret start]: #\n".repeat(3000), "VFhDMwAA".repeat(50000), "VFhDMwAA\n".repeat(20000), `VFhDMwAA${"\nAAAAAAAA".repeat(20000)}`,
+    "[Texcret start]: #\nVFhDMwAA\n".repeat(10000) + "[Texcret end]: #", "[ ".repeat(20000), `[Texcret start]: #${" ".repeat(100000)}x`, "[" + " ".repeat(50000), `VFhDMwAA${" ".repeat(100000)}`]) Texcret.texcretsIn(t);
+  assert.ok(Date.now() - start < 3000, `${Date.now() - start} ms`);
+});
+
+test("where a wrapped texcret ends", () => {
+  const { Texcret } = loadTexcret();
+  const M = "VFhDMwAA", full = M + "A".repeat(68), line = "B".repeat(76);
+  const find = (t) => Texcret.texcretsIn(t);
+  assert.deepEqual(find(`${full}\n${line}\nCC\nEND`), [`${full}\n${line}\nCC`]); // after a shorter line
+  assert.deepEqual(find(`${full}\n${line.slice(1)}=\nEND`), [`${full}\n${line.slice(1)}=`]); // after padding
+  assert.deepEqual(find(`${full}\n${line}D`), [full]); // a longer one
+  assert.deepEqual(find(`${full}\n${full}\nCC`), [full, `${full}\nCC`]); // another one
+  assert.deepEqual(find(`${full}\n\n${line}`), [full]);
+  assert.deepEqual(find(`${full}\nCC and\n[Texcret start]: #\n${M}\n[Texcret end]: #\n${M}B`), [`${full}\nCC`, M, `${M}B`]);
+});
+
+test("a header that doesn't open stays, also when nothing left is of its document", async () => {
+  const [a] = await owners();
+  const { Texcret, logs } = loadTexcret();
+  const ct = await Texcret.encrypt(pt, "n", { recipients: await Texcret.parseRecipients(a) });
+  await Texcret._addKemKey(seeds[0].slice());
+  assert.equal(await Texcret.decryptText(`${doc.header_b64}\n\n${Texcret.b64(ct)}`), `${doc.header_b64}\n\nfor you`);
+  ct[ct.length - 1] ^= 1;
+  logs.length = 0;
+  assert.equal(await Texcret.decrypt(ct), undefined);
+  assert.ok(!logs.some((l) => /another credential/.test(l)), "it is ours, only damaged");
+  const broken = await Texcret.encrypt(pt, "n", { recipients: await Texcret.parseRecipients(a) });
+  broken[6 + 3 + 12 + 2 + 1 + 2 + 3 + 8 + 5] ^= 1; // the KEM ciphertext of our recipient
+  logs.length = 0;
+  assert.equal(await Texcret.decrypt(broken), undefined);
+  assert.ok(!logs.some((l) => /another credential/.test(l)), logs.join("\n"));
 });

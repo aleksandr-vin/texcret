@@ -497,7 +497,7 @@ window.Texcret = {
   },
 
   _recipientText(r) {
-    const label = [...r.label.split(/\s+/).join(" ")];
+    const label = [...r.label.replace(/"/g, "'").split(/\s+/).join(" ")];
     const short = label.length > 40 ? label.slice(0, 39).join("") + "…" : label.join("");
     return `${r.id}${short ? ` "${short}"` : ""}`;
   },
@@ -505,8 +505,12 @@ window.Texcret = {
   // Recipients box, shared by the pages: a `text` area, a `file` input and `output` for who is in it.
   // Returns a function that reads the box: [] if it is empty, and it throws if anything in it is wrong.
   wireRecipientsUi({ text, file, output }) {
-    let timer, shown = 0;
-    const read = async () => (text.value.trim() ? this.parseRecipients(text.value) : []);
+    let timer, shown = 0, loading = null, failed = null; // failed: of the chosen file, until something else is in
+    const read = async () => {
+      await loading;
+      if (failed) throw failed;
+      return text.value.trim() ? this.parseRecipients(text.value) : [];
+    };
     const show = async () => {
       const turn = ++shown;
       let out;
@@ -521,13 +525,12 @@ window.Texcret = {
     };
     text.oninput = () => {
       shown++; // what is shown, or being read, is of other text
+      loading = failed = null;
       output.textContent = "";
       clearTimeout(timer);
       timer = setTimeout(show, 250);
     };
-    file.onchange = async () => {
-      const f = file.files[0];
-      if (!f) return;
+    const load = async (f) => {
       const turn = ++shown;
       clearTimeout(timer);
       text.value = output.textContent = "";
@@ -542,12 +545,20 @@ window.Texcret = {
         await this.parseRecipients(content); // before the box changes its line ends
         if (turn !== shown) return;
         text.value = content.replace(/^\uFEFF/, "");
-        await show();
+        show(); // not awaited: it reads the box, which waits for this
       } catch (e) {
-        if (turn === shown) output.textContent = `❌ ${f.name}: ${e.message}`;
-      } finally {
-        file.value = ""; // the same file can be chosen again
+        if (turn !== shown) return;
+        failed = new Error(`${f.name}: ${e.message}`);
+        output.textContent = "❌ " + failed.message;
       }
+    };
+    file.onchange = () => {
+      const f = file.files[0];
+      if (!f) return;
+      failed = null;
+      loading = load(f);
+      file.value = ""; // the same file can be chosen again
+      return loading;
     };
     show(); // browsers refill the box on a reload
     return read;
@@ -1172,6 +1183,11 @@ window.Texcret = {
         + "either this browser computes a wrong key for security keys (see the README), or it was encrypted with one, "
         + "or the texcret was modified. Try another browser, or another recipient.");
     }
+    const kem = recipients.filter((r) => r.supported && r.type === V.R_XWING).map((r) => this.hex(r.keyId));
+    if (kem.length && this._kemKeys.length && !this._kemKeys.some((k) => kem.includes(k.id))) {
+      this.log(`⚠️ It is encrypted for the X-Wing key(s) ${kem.slice(0, 5).join(", ")}${kem.length > 5 ? ", …" : ""}, `
+        + `not for yours (${this._kemKeys.map((k) => k.id).join(", ")}). Is it another credential?`);
+    }
     if (failed) throw new Error(`A recipient could not be tried: ${failed.message}`);
     return null;
   },
@@ -1184,7 +1200,7 @@ window.Texcret = {
     }
   },
 
-  async _decryptV3(data) {
+  async _decryptV3(data, docs = this._docs) {
     const V = this.V3;
     const obj = this.parseV3(data);
 
@@ -1200,7 +1216,7 @@ window.Texcret = {
     if (obj.kind === V.DOC_HEADER) {
       const id = this.hex(obj.docId);
       const bytes = this.hex(this.concat(obj.signed, obj.tag));
-      const known = this._docs.get(id);
+      const known = docs.get(id);
       if (known) {
         if (known.header !== bytes) {
           known.conflict = true; // same rule as the CLI: none of its blocks open
@@ -1219,14 +1235,14 @@ window.Texcret = {
       if (!(await native.subtle.verify("HMAC", macKey, obj.tag, obj.signed))) {
         throw new Error("The document header was modified (bad tag).");
       }
-      this._docs.set(id, {
+      docs.set(id, {
         key: docKey, blockIds: new Set(obj.blockIds.map((b) => this.hex(b))), header: bytes, seen: new Set(),
       });
       this.log("🔑 Document header unlocked.");
       return { buffer: new Uint8Array(0), name: "", header: true };
     }
 
-    const doc = this._docs.get(this.hex(obj.docId));
+    const doc = docs.get(this.hex(obj.docId));
     if (!doc) throw new Error("Its document header is not loaded (decrypt the header first).");
     if (doc.conflict) throw new Error("Conflicting document headers for its document.");
     doc.seen.add(this.hex(obj.blockId));
@@ -1252,6 +1268,10 @@ window.Texcret = {
       return;
     }
     try {
+      if (opts.recipients) { // the key says who it is, not the caller
+        opts = { ...opts, recipients: await Promise.all(opts.recipients.map(async ({ publicKey, label }) => (
+          { publicKey, label: String(label ?? ""), id: this.hex(await this.keyId(publicKey)) }))) };
+      }
       // strength gate: only when encrypting (decrypting old content never checks)
       const creds = this._writeCredentials(opts); // one snapshot: what is checked is what is written
       if (creds.length === 0) {
@@ -1292,7 +1312,13 @@ window.Texcret = {
 
       this.log("🔒 Encrypted with a fresh data key and wrapped for",
         creds.length, "recipient(s).");
-      for (const [type, r] of creds) if (type === this.V3.R_XWING) this.log("Recipient", this._recipientText(r));
+      const of = (t) => creds.filter(([type]) => type === t).map(([, c]) => c);
+      const keys = of(this.V3.R_XWING);
+      if (keys.length) {
+        this.log(`It opens with ${of(this.V3.R_PRF).length} loaded PRF key(s), ${passwords.length} loaded password(s) and these public keys:`);
+        for (const r of keys) this.log("Recipient", this._recipientText(r));
+        this.log("Recipients fingerprint:", await this.recipientsFingerprint(keys));
+      }
       this.dlog("iv (data):", this.b64(dataIv.buffer));
       this.dlog("name:", name);
       return out;
@@ -1305,11 +1331,11 @@ window.Texcret = {
    * Returns { buffer, name } ({ header: true } and an empty buffer for a document
    * header, which unlocks its blocks), or undefined on failure.
    */
-  async decrypt(data) {
+  async decrypt(data, docs = this._docs) { // docs: where unlocked document headers are kept
     if (refusal) return this._refuse();
     if (!this.isV3(data)) return this.decryptV2(data);
     try {
-      const res = await this._decryptV3(data);
+      const res = await this._decryptV3(data, docs);
       if (!res.header) {
         this.log("🔓 Decrypted.");
         this.dlog("file name:", res.name);
@@ -1406,40 +1432,103 @@ window.Texcret = {
     return new RegExp(String.raw`${magic}[A-Za-z0-9+/=]*(?:\s+(?!${magic})[A-Za-z0-9+/=]+)*`, "g");
   },
 
-  // The texcrets (base64) in a text, such as a pasted file.
-  texcretsIn(text) { return [...text.matchAll(this.base64Pattern())].map((m) => m[0]); },
+  // Texcrets in a text such as a pasted file: [{ start, end, text (base64) }]. Between [Texcret start] and
+  // [Texcret end] lines (start and end include them), like the CLI, or on their own. Unlike base64Pattern(), a word
+  // after one is not taken for more of it: lines go on only while they are as long as the first (at most 100).
+  _findTexcrets(text) {
+    const magics = [this.b64(this.MAGIC2), this.b64(this.MAGIC3)];
+    const isMagic = (t) => magics.some((m) => t.startsWith(m));
+    const out = [];
+    const raw = (from, to) => {
+      const part = text.slice(from, to);
+      const re = new RegExp(`(?:${magics.map((m) => m.replace(/[+]/g, "\\+")).join("|")})[A-Za-z0-9+/=]*`, "g");
+      for (let m; (m = re.exec(part));) {
+        let end = re.lastIndex, last = m[0];
+        while (m[0].length <= 100 && last.length === m[0].length && !last.endsWith("=")) {
+          const next = /^(?:[ \t]*\r?\n[ \t]*|[ \t]+)([A-Za-z0-9+/=]+)/.exec(part.slice(end, end + 300));
+          if (!next || next[1].length > m[0].length || isMagic(next[1])) break;
+          end += next[0].length;
+          last = next[1];
+        }
+        out.push({ start: from + m.index, end: from + end, text: part.slice(m.index, end) });
+        re.lastIndex = end;
+      }
+    };
+    const marker = (w) => String.raw`\[\s*texcret\s+${w}\s*\]\s*:\s*#`;
+    const starts = new RegExp(marker("start"), "gi"), ends = new RegExp(marker("end"), "gi");
+    let at = 0;
+    for (let m; (m = starts.exec(text));) {
+      ends.lastIndex = starts.lastIndex;
+      const e = ends.exec(text);
+      if (!e) break;
+      const inner = text.slice(starts.lastIndex, e.index).trim();
+      if (!isMagic(inner) || !/^[A-Za-z0-9+/=\s]*$/.test(inner)) continue; // prose about markers
+      raw(at, m.index);
+      out.push({ start: m.index, end: ends.lastIndex, text: inner });
+      at = starts.lastIndex = ends.lastIndex;
+    }
+    raw(at, text.length);
+    return out;
+  },
+
+  texcretsIn(text) { return this._findTexcrets(text).map((f) => f.text); },
 
   // Decrypt every texcret in a text with what is loaded, document headers first. Resolves to the text with
-  // what was decrypted in place (headers and the [Texcret start]/[end] lines around it are left out), or
-  // undefined if nothing opened. What doesn't open stays as it is.
+  // what was decrypted in place, or undefined if no block opened. What doesn't open stays as it is, and so
+  // does a document header that something left may need.
   async decryptText(text) {
     if (refusal) return this._refuse();
-    const found = this.texcretsIn(text);
+    const found = this._findTexcrets(text);
     if (!found.length) {
       this.log("❌ No texcret there.");
       return;
     }
-    const bytes = (t) => { try { return new Uint8Array(this.ubuf(t)); } catch (_) { return null; } };
-    const isHeader = (t) => { const u8 = bytes(t); return u8 !== null && this.isV3(u8) && u8[7] === this.V3.DOC_HEADER; };
-    const done = new Map();
-    this._busy++;
-    try {
-      for (const t of [...found.filter(isHeader), ...found.filter((t) => !isHeader(t))]) {
-        if (done.has(t)) continue;
-        const u8 = bytes(t);
-        if (!u8) this.log("❌ A texcret is damaged (not base64).");
-        done.set(t, u8 ? await this.decrypt(u8) : undefined);
+    for (const f of found) {
+      try {
+        f.bytes = new Uint8Array(this.ubuf(f.text));
+        f.obj = this.isV3(f.bytes) ? this.parseV3(f.bytes) : null;
+        f.kind = f.obj && f.obj.kind;
+      } catch (e) {
+        f.bad = true;
+        this.log("❌ A texcret is damaged:", e.message);
       }
-    } finally {
-      this._busy--;
     }
-    if (![...done.values()].some(Boolean)) return;
-    const around = String.raw`(?:\[Texcret start\]: #\s*)?(${this.base64Pattern().source})(?:\s*\[Texcret end\]: #)?(\s*)`;
-    return text.replace(new RegExp(around, "g"), (all, t, space) => {
-      const res = done.get(t);
-      if (!res) return all;
-      return res.header ? "" : this.dec.decode(res.buffer) + space;
-    });
+    const V = this.V3, isHeader = (f) => f.kind === V.DOC_HEADER;
+    const docs = new Map(); // of this text alone: an earlier one must not open its blocks, or be in conflict
+    const done = new Map(); // a texcret that is there twice
+    for (const f of [...found.filter(isHeader), ...found.filter((x) => !isHeader(x))]) {
+      if (f.bad) continue;
+      const key = this.hex(f.bytes);
+      if (!done.has(key)) done.set(key, await this.decrypt(f.bytes, docs));
+      f.res = done.get(key);
+      if (f.res && !f.res.header) {
+        try {
+          f.plain = native.strictUtf8.decode(f.res.buffer);
+        } catch (_) {
+          this.log("❌ A texcret is not text (UTF-8); left as it is.");
+        }
+      }
+    }
+    for (const doc of docs.values()) this._warnMissing(doc, "text");
+    const left = found.filter((f) => !isHeader(f) && f.plain === undefined);
+    if (!found.some((f) => f.plain !== undefined)) {
+      if (!left.length) this.log("❌ There is only a document header, without its blocks.");
+      return;
+    }
+    const needed = (f) => found.some((x) => x.bad) || left.some((x) => x.obj && x.obj.docId && this.hex(x.obj.docId) === this.hex(f.obj.docId));
+    let out = "", at = 0;
+    for (const f of found) {
+      if (isHeader(f) ? (!f.res || needed(f)) : f.plain === undefined) continue;
+      out += text.slice(at, f.start) + (isHeader(f) ? "" : f.plain);
+      at = f.end;
+      if (isHeader(f)) at += /^\s*/.exec(text.slice(at))[0].length; // and the space after it
+    }
+    return out + text.slice(at);
+  },
+
+  _warnMissing(doc, where) {
+    const missing = [...doc.blockIds].filter((id) => !doc.seen.has(id)).length;
+    if (missing) this.log(`⚠️ ${missing} block(s) listed in a document header are missing from the ${where}.`);
   },
 
   /* ====== Decrypt text content of all .texcreted elements ====== */
@@ -1547,10 +1636,7 @@ window.Texcret = {
           await processTextNode(node);
         }
       }
-      for (const doc of this._docs.values()) {
-        const missing = [...doc.blockIds].filter((id) => !doc.seen.has(id)).length;
-        if (missing) this.log(`⚠️ ${missing} block(s) listed in a document header are missing from the page.`);
-      }
+      for (const doc of this._docs.values()) this._warnMissing(doc, "page");
     } finally {
       this._busy--;
       this.cleanSecrets();

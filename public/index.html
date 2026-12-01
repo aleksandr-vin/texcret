@@ -72,7 +72,7 @@
 </div>
 
 <p><button id="encrypt">Encrypt plaintext</button> (for the loaded secrets and these public keys)</p>
-<p><button id="decrypt">Decrypt ciphertext</button> (trying all loaded secrets; a whole encrypted Markdown file works too)</p>
+<p><button id="decrypt">Decrypt ciphertext</button> (trying all loaded secrets; a whole encrypted Markdown file works too; it opens in the Plaintext box)</p>
 
 <p>
 <div class="inputs">
@@ -80,13 +80,13 @@
     <label for="pt">Plaintext:</label>
   </p>
   <p>
-    <textarea name="pt" id="pt" value="" rows="3" cols="59">hello from the sea 🐬</textarea>
+    <textarea name="pt" id="pt" autocomplete="off" rows="3" cols="59">hello from the sea 🐬</textarea>
   </p>
   <p>
     <label for="ct">Ciphertext (base64, or text with texcrets in it):</label>
   </p>
   <p>
-    <textarea name="ct" id="ct" value="" rows="6" cols="59"></textarea>
+    <textarea name="ct" id="ct" autocomplete="off" rows="6" cols="59"></textarea>
   </p>
 </div>
 </p>

@@ -134,7 +134,7 @@ async function init() {
   });
   $("#forget-all").onclick = () => {
     Texcret.cleanSecrets();
-    $("#recipients").value = "";
+    $("#recipients").value = $("#pt").value = "";
     $("#recipients").oninput();
     $("#password").value = $("#confirm").value = $("#pass-strength").textContent = "";
     showLoaded();

@@ -212,7 +212,7 @@ try {
         set("#pt", "from the page");
         await $("#encrypt").onclick();
         out.refused = $("#ct").value;
-        set("#recipients", ${JSON.stringify(`${line}\n`)});
+        set("#recipients", ${JSON.stringify(`${line}\n${again}\n`)}); // the authenticator picks either credential
         for (let i = 0; i < 60 && !$("#recipients-state").textContent; i++) await new Promise((r) => setTimeout(r, 50));
         out.state = $("#recipients-state").textContent;
         await $("#encrypt").onclick();
@@ -232,8 +232,8 @@ try {
         out.auto = $("#authState").textContent;
         return out;`);
       assert.equal(r.refused, "", page);
-      assert.match(r.state, new RegExp(`^1 recipient.*\\n${line.slice(-16)} .*\\nFingerprint: [0-9a-f]{64}$`));
-      assert.deepEqual(r.types, [3], "for the public key only");
+      assert.match(r.state, new RegExp(`^\\d recipient.*\\n${line.slice(-16)} [^]*\\nFingerprint: [0-9a-f]{64}$`));
+      assert.ok(r.types.length && r.types.every((t) => t === 3), "for public keys only");
       assert.match(r.loaded, /0 PRF, 1 X-Wing/);
       assert.equal(r.touches, 1);
       assert.equal(r.own, "from the page");
