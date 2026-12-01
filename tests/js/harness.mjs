@@ -34,14 +34,14 @@ export const u8ToB64 = (u8) => Buffer.from(u8).toString("base64");
  * @param {object} [opts]
  * @param {Crypto} [opts.crypto]  replacement for globalThis.crypto
  * @param {object} [opts.globals] extra browser globals (navigator, document, location, setTimeout, ...)
+ * @param {object} [opts.window] what texcret.js sees as window (isSecureContext, top, self, trustedTypes)
  * @param {boolean} [opts.withVendor] pre-load public/vendor/ (as if its scripts were already on the page)
  * @param {object} [opts.argon2] Argon2id parameters encrypt() writes (default: cheap test parameters)
  * @returns {{ Texcret: any, logs: string[] }}
  */
 export const ARGON2_TEST = { memoryKib: 1024, iterations: 1, parallelism: 1 };
 
-export function loadTexcret({ crypto = globalThis.crypto, globals = {}, withVendor = true, argon2 = ARGON2_TEST } = {}) {
-  const window = {};
+export function loadTexcret({ crypto = globalThis.crypto, globals = {}, withVendor = true, argon2 = ARGON2_TEST, window = {} } = {}) {
   const logs = [];
   const console = { log: (...a) => logs.push(a.join(" ")), error: () => {} };
   const env = { window, crypto, console, ...globals };

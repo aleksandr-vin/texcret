@@ -1,4 +1,4 @@
-# Simple workflow for deploying static content to GitHub Pages
+# Deploy the pages: main at the root, and every signed release at /vX.Y.Z/
 name: Deploy static content to Pages
 
 on:
@@ -27,17 +27,18 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # with the release tags
       - name: Setup Pages
         uses: actions/configure-pages@v5
-      - name: Set version in JS
-        run: |
-          COMMIT=$(git rev-parse --short HEAD)
-          sed -i -E 's/^([[:space:]]*VERSION[[:space:]]*:[[:space:]]*")([^"]*)("[[:space:]]*,[[:space:]]*)$/\1\2+'"$COMMIT"'\3/' public/texcret.js
-          grep -n 'VERSION:' public/texcret.js
+      - name: Install minisign
+        run: sudo apt-get update -q && sudo apt-get install -yq minisign
+      - name: Assemble the site
+        run: tools/assemble_site.sh _site
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: 'public'
+          path: '_site'
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

@@ -404,5 +404,5 @@ def test_prf_check_tool_tells_a_browser_that_hashes_twice(monkeypatch):
     for label, salt in (("correct (WebAuthn PRF):", h), ("if it hashed twice:", lambda s: h(h(s)))):
         a, b = (tool.fp(hmac.digest(b"A" * 32, salt(s), "sha256")) for s in (tool.A, tool.B))
         assert f"A={a} B={b}" in line(label)
-    page = (ROOT / "public" / "prf-check.html").read_text(encoding="utf-8")
+    page = (ROOT / "public" / "prf-check.js").read_text(encoding="utf-8")
     assert '"texcret/diag/" + n' in page and tool.A == sha256(b"texcret/diag/A")

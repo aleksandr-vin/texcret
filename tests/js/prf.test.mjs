@@ -53,8 +53,13 @@ function fakeAuthenticator(creds, { chosen = 0, prfSupported = true, mangle = (r
   return state;
 }
 
+// texcret.js takes navigator.credentials at load; tests replace the mock's get() later
+const live = (auth) => ({ credentials: {
+  create: (o) => auth.navigator.credentials.create(o), get: (o) => auth.navigator.credentials.get(o),
+} });
+
 function load(auth, globals = {}) {
-  const r = loadTexcret({ globals: { navigator: auth.navigator, location: { hostname: "example.org" }, ...globals } });
+  const r = loadTexcret({ globals: { navigator: live(auth), location: { hostname: "example.org" }, ...globals } });
   r.Texcret.setRPName("test");
   r.Texcret.setUser("u", "U");
   return r;

@@ -1,0 +1,60 @@
+body {
+  align-items: center;
+  /* vertical centering */
+  justify-content: center;
+  /* horizontal centering */
+
+  font: 24px/1.4 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+
+  max-width: 95%;
+  margin: 3rem auto;
+}
+
+/* Make all elements inherit font (form elements don’t by default) */
+*,
+input,
+button,
+textarea,
+select {
+  font: inherit;
+}
+
+.ref-info {
+  font: 12px/1.4 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+}
+
+button {
+  padding: .6rem 1rem;
+  margin-right: .5rem;
+}
+
+#log {
+  white-space: pre-wrap;
+  background: #f6f6f8;
+  padding: 1rem;
+  border-radius: 8px;
+}
+
+.pass {
+  background: #dddddd;
+  padding: 1rem;
+  border-radius: 0px;
+}
+
+.inputs {
+  background: #dddddd;
+  padding: 1rem;
+  border-radius: 0px;
+}
+
+.user-data {
+  background: #dddddd;
+  padding: 1rem;
+  border-radius: 0px;
+}
+
+.examples {
+  background: #dddddd;
+  padding: 1rem;
+  border-radius: 0px;
+}
