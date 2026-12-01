@@ -1,11 +1,15 @@
 """X-Wing public-key recipients (#6): key text, recipients files, CLI without secrets, batches."""
 
 import importlib
+import importlib.util
+import json
 import os
+import re
 
 import pytest
 from typer.testing import CliRunner
 
+from conftest import VECTORS_DIR
 from texcret import blocks, prf, recipients, utils, v3, xwing
 from texcret.cli import app
 from texcret.commands.detexcret import process_texcreted_blocks
@@ -425,3 +429,24 @@ def test_labels_are_shown_on_one_line_and_short():
     assert recipients._shown("a\t\t  b") == '"a b"'
     assert recipients._shown("x" * 40) == '"' + "x" * 40 + '"'
     assert len(recipients._shown("x" * 41)) == 42
+
+
+SHARED = json.loads((VECTORS_DIR / "recipients.json").read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("v", SHARED["files"], ids=lambda v: v["id"])
+def test_shared_recipients_files(tmp_path, v):
+    f = tmp_path / "r.txt"
+    f.write_bytes(v["text"].encode())
+    if "error" in v:
+        with pytest.raises(ValueError, match=re.escape(v["error"]) or "."):
+            recipients.load(f)
+    else:
+        assert [[k.id.hex(), k.label] for k in recipients.load(f)] == v["keys"]
+
+
+def test_shared_recipients_are_what_the_generator_gives():
+    spec = importlib.util.spec_from_file_location("generate_recipients", VECTORS_DIR / "generate_recipients.py")
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    assert (VECTORS_DIR / "recipients.json").read_text(encoding="utf-8") == gen.render()

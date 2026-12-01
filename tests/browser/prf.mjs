@@ -202,10 +202,50 @@ try {
       await Texcret.decretex(nodes);
       return nodes.map((n) => n.nodeValue.trim()).concat(__logs);`);
     assert.deepEqual(got.slice(0, 4), ["", "written with public keys", "", "second batch"], got.join("\n"));
+    // the pages: the recipients box, Load X-Wing key, and a whole file in the ciphertext box
+    for (const page of ["/demo.html", "/index.html"]) {
+      await open(page);
+      const r = await run(`
+        const $ = (q) => document.querySelector(q), set = (q, v) => { $(q).value = v; $(q).oninput?.(); };
+        const out = {};
+        set("#recipients", ${JSON.stringify(`${line}\noops`)});
+        set("#pt", "from the page");
+        await $("#encrypt").onclick();
+        out.refused = $("#ct").value;
+        set("#recipients", ${JSON.stringify(`${line}\n`)});
+        for (let i = 0; i < 60 && !$("#recipients-state").textContent; i++) await new Promise((r) => setTimeout(r, 50));
+        out.state = $("#recipients-state").textContent;
+        await $("#encrypt").onclick();
+        out.types = Texcret.parseV3(new Uint8Array(Texcret.ubuf($("#ct").value))).recipients.map((x) => x.type);
+        set("#pt", "");
+        await $("#load-kem").onclick();
+        out.loaded = $("#authState").textContent;
+        out.touches = __touches;
+        await $("#decrypt").onclick();
+        out.own = $("#pt").value;
+        set("#ct", ${JSON.stringify(md())});
+        await $("#decrypt").onclick();
+        out.file = $("#pt").value;
+        $("#forget-all").onclick();
+        out.after = [$("#recipients").value, $("#recipients-state").textContent, Texcret._loaded()];
+        await $("#authenticate").onclick(); // the file in the box needs the X-Wing key
+        out.auto = $("#authState").textContent;
+        return out;`);
+      assert.equal(r.refused, "", page);
+      assert.match(r.state, new RegExp(`^1 recipient.*\\n${line.slice(-16)} .*\\nFingerprint: [0-9a-f]{64}$`));
+      assert.deepEqual(r.types, [3], "for the public key only");
+      assert.match(r.loaded, /0 PRF, 1 X-Wing/);
+      assert.equal(r.touches, 1);
+      assert.equal(r.own, "from the page");
+      assert.match(r.file, /^\s*written with public keys\s*second batch\s*$/);
+      assert.deepEqual(r.after, ["", "", 0]);
+      assert.match(r.auto, /1 PRF, 1 X-Wing/);
+    }
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
   console.log("ok  enroll in Chrome, encrypt with only recipients.txt in the CLI (two batches), decrypt in Chrome");
+  console.log("ok  pages: encrypt for a public key with nothing loaded, load the X-Wing key, decrypt a pasted file");
 
   await send("WebAuthn.removeVirtualAuthenticator", { authenticatorId: first });
   await addAuthenticator(false);

@@ -21,9 +21,13 @@ async function init() {
 
   async function doAuthenticate() {
     const matches = await Texcret.findAllTexcrets();
-    const texts = [$("#ct").value, ...matches.map((m) => m.text)];
+    const texts = [...Texcret.texcretsIn($("#ct").value), ...matches.map((m) => m.text)];
     const epochs = Texcret.epochsIn(texts), kem = Texcret.needsKem(texts);
     await Texcret.authenticate(showLoaded, { epochs, kem });
+  }
+
+  async function doLoadKem() {
+    await Texcret.authenticate(showLoaded, { kem: true, exact: true, legacy: false });
   }
 
   async function doLoadPassword() {
@@ -40,19 +44,22 @@ async function init() {
 
   async function doEncrypt() {
     const data = Texcret.enc.encode($("#pt").value);
-    const out = await Texcret.encrypt(data, "some file name");
+    let recipients;
+    try {
+      recipients = await readRecipients(); // what the box has now
+    } catch (e) {
+      log("❌ Nothing encrypted. Recipients: " + e.message);
+      return;
+    }
+    const out = await Texcret.encrypt(data, "some file name", { recipients });
     if (out) {
       $("#ct").value = Texcret.b64(out.buffer);
     }
   }
 
   async function doDecrypt() {
-    const data = new Uint8Array(Texcret.ubuf($("#ct").value));
-    const res = await Texcret.decrypt(data);
-    if (res) {
-      const pt = Texcret.dec.decode(res.buffer);
-      $("#pt").value = pt;
-    }
+    const pt = await Texcret.decryptText($("#ct").value);
+    if (pt !== undefined) $("#pt").value = pt;
   }
 
   // ---- Fake: a random PRF epoch key (not from any authenticator)
@@ -90,13 +97,19 @@ async function init() {
   $('#encrypt').onclick = doEncrypt;
   $('#register').onclick = doRegister;
   $('#authenticate').onclick = doAuthenticate;
+  $('#load-kem').onclick = doLoadKem;
   $('#pass-to-secret').onclick = doLoadPassword;
 
   Texcret.wirePasswordUi({
     password: $("#password"), confirm: $("#confirm"), button: $("#gen-pass"), output: $("#pass-strength"),
   });
+  const readRecipients = Texcret.wireRecipientsUi({
+    text: $("#recipients"), file: $("#recipients-file"), output: $("#recipients-state"),
+  });
   $("#forget-all").onclick = () => {
     Texcret.cleanSecrets();
+    $("#recipients").value = "";
+    $("#recipients").oninput();
     $("#password").value = $("#confirm").value = $("#pass-strength").textContent = "";
     showLoaded();
   };

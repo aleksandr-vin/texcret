@@ -205,6 +205,11 @@ Readers open it on the site with their authenticator, or with `--security-key` i
 X-Wing (post-quantum ML-KEM-768 combined with X25519), derived from the credential's PRF each time; it
 isn't stored, and the bridge page doesn't send it.
 
+- The site's pages (`index.html`, `demo.html`) encrypt for public keys too: paste the lines of a
+  `recipients.txt`, or choose the file. It is read by the same rules, and shows the same fingerprint. Whatever else
+  is loaded on the page (PRF keys, passwords) also becomes a recipient; with nothing loaded, only the public keys.
+  "Load X-Wing key" (one touch) or Authenticate loads the key that decrypts, and a whole encrypted Markdown file
+  can be pasted as ciphertext.
 - With `--recipients`, new blocks always get a header of their own (about 1.6 KB of base64 per recipient
   and run). Existing blocks stay as they are. An existing header is never reused on the strength of an
   X-Wing key: whoever has the public keys could have planted it, to read what is added.

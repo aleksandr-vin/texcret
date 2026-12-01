@@ -142,7 +142,7 @@ prefix (9) | dataIv (12) | nameLen (2) | name (UTF-8) | recipients | ciphertext
   authenticated; readers still use only its last path component.
 
 Writer randomness order: dataKey (32), dataIv (12), then per recipient salt (16), wrapIv (12) (only
-wrapIv for X-Wing, besides its encapsulation).
+wrapIv for X-Wing, besides its encapsulation: the vectors have its 64 bytes as `eseed_hex`).
 
 ### Document header (kind 0x02)
 
