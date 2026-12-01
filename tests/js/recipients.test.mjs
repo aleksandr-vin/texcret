@@ -106,7 +106,7 @@ test("a whole Markdown file opens in place, header first, also when it comes las
   const { Texcret: other } = loadTexcret();
   await useCredentials(other, doc.credentials);
   const raw = [...doc.blocks.map((b) => b.blob_b64), doc.header_b64].join("\n\n");
-  assert.equal(await other.decryptText(raw), doc.blocks.map(text).join("\n\n"));
+  assert.equal(await other.decryptText(raw), `${one}\n\n${two}\n\n`); // only the header is gone
 });
 
 test("one texcret alone gives exactly its text", async () => {
