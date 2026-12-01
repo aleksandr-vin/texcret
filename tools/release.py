@@ -6,9 +6,10 @@
     uv run python tools/release.py dev X.Y.Z      open the next version: the released files may change again
     uv run python tools/release.py site NEW_DIR   assemble the site: public/ and, at vX.Y.Z/, every release
 
-A release is texcret.js and vendor/. Its manifest lists their SHA-384 and is signed by hand with minisign.
+A release is texcret.js and vendor/. Its manifest lists their SHA-384 and is signed by hand with an SSH
+key (ssh-keygen -Y).
 releases.txt pins every manifest ("X.Y.Z sha384-..."), so that a release can't change or vanish unnoticed;
-"withdrawn" after a line takes that release off the site. keys/*.pub are the current and former keys.
+"withdrawn" after a line takes that release off the site. allowed_signers has the current and former keys.
 """
 
 import base64
@@ -25,7 +26,8 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MANIFEST, SIGNATURE, LIST = "manifest.json", "manifest.json.minisig", "releases.txt"
+MANIFEST, SIGNATURE, LIST = "manifest.json", "manifest.json.sig", "releases.txt"
+SIGNERS, SIGNER = "allowed_signers", "texcret-release"  # SIGNER: the principal, and the namespace
 VERSION_RE = re.compile(r'^(  VERSION: ")([^"]*)(")', re.M)
 RELEASE_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 URL_RE = re.compile(r"(https://aleksandr\.vin/texcret/v)(X\.Y\.Z|[0-9]+\.[0-9]+\.[0-9]+)(/)")
@@ -130,14 +132,16 @@ def dev(root: Path, version: str) -> None:
 
 
 def verify(root: Path, public: Path) -> None:
-    keys = sorted((root / "keys").glob("*.pub"))
-    if not keys:
-        raise ValueError("no keys/*.pub to verify signatures with")
-    for key in keys:
-        r = subprocess.run(["minisign", "-V", "-q", "-p", str(key), "-m", str(public / MANIFEST)], capture_output=True)
-        if r.returncode == 0:
-            return
-    raise ValueError(f"{MANIFEST} is not signed by any of keys/*.pub")
+    if not (root / SIGNERS).exists():
+        raise ValueError(f"no {SIGNERS} to verify signatures with")
+    if not (public / SIGNATURE).exists():
+        raise ValueError(f"{MANIFEST} is not signed")
+    r = subprocess.run(
+        ["ssh-keygen", "-Y", "verify", "-f", str(root / SIGNERS), "-I", SIGNER, "-n", SIGNER, "-s", str(public / SIGNATURE)],
+        input=(public / MANIFEST).read_bytes(), capture_output=True,
+    )
+    if r.returncode:
+        raise ValueError(f"{MANIFEST} is not signed by any key in {SIGNERS}: {r.stderr.decode(errors='replace').strip()}")
 
 
 def check_release(public: Path, version: str, pinned: str) -> None:
@@ -165,11 +169,7 @@ def check(root: Path) -> None:
         raise ValueError(f"public/{MANIFEST} is not the one {LIST} has for {last}")
     if urls != {last} or sris != {json.loads(data)["files"]["texcret.js"]}:
         raise ValueError(f"the README's version or integrity is not that of {last}")
-    signature = root / "public" / SIGNATURE
-    if not signature.exists() or f"trusted comment: texcret {last}" not in signature.read_text(encoding="utf-8").splitlines():
-        raise ValueError(f"public/{MANIFEST} is not signed (with the comment 'texcret {last}')")
-    if shutil.which("minisign"):
-        verify(root, root / "public")
+    verify(root, root / "public")
     if version.endswith("-dev"):
         if order(version.removesuffix("-dev")) <= order(last):
             raise ValueError(f"{version} is not later than {last}")
@@ -200,8 +200,6 @@ def site(root: Path, out: Path) -> None:
                 tar.extractall(work, filter="data")
             check_release(work / "public", version, pinned)
             verify(root, work / "public")
-            if js_version(work) != version:
-                raise ValueError(f"{version}: texcret.js has {js_version(work)}")
             ready[version] = work / "public"
         # the root may be ahead of the last release: only vX.Y.Z/ has a manifest
         shutil.copytree(public, out, ignore=shutil.ignore_patterns(MANIFEST, SIGNATURE, ".*"))
@@ -219,7 +217,7 @@ def main(args) -> int:
         if args == ["prepare"]:
             version = prepare(ROOT)
             print(f"Prepared {version}. Now sign it:\n"
-                  f"  minisign -Sm public/{MANIFEST} -s ~/.minisign/texcret.key -t 'texcret {version}'")
+                  f"  ssh-keygen -Y sign -n {SIGNER} -f ~/.ssh/{SIGNER}.pub public/{MANIFEST}")
         elif args == ["check"]:
             check(ROOT)
             print("ok")

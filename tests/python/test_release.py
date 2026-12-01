@@ -2,7 +2,6 @@
 
 import importlib.util
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -16,11 +15,6 @@ release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
 
 PAGES = sorted((ROOT / "public").glob("*.html"))
-# Stands in for minisign: a "signature" is the key's text and the file's hash.
-MINISIGN = """#!/bin/sh
-while [ $# -gt 0 ]; do case $1 in -p) key=$2; shift;; -m) file=$2; shift;; esac; shift; done
-[ "$(tail -1 "$file.minisig")" = "$(cat "$key") $(openssl dgst -sha384 -r "$file" | cut -d' ' -f1)" ]
-"""
 
 
 def git(repo, *args):
@@ -28,11 +22,16 @@ def git(repo, *args):
                     "-c", "tag.gpgsign=false", *args], check=True, capture_output=True)
 
 
-def sign(repo, key="key one"):
+def sign(repo, key="one", namespace="texcret-release"):
     m = repo / "public/manifest.json"
-    h = subprocess.run(["openssl", "dgst", "-sha384", "-r", str(m)], capture_output=True, text=True).stdout.split()[0]
-    (repo / "public/manifest.json.minisig").write_text(
-        f"untrusted comment: x\nsig\ntrusted comment: texcret {json.loads(m.read_text())['version']}\n{key} {h}\n")
+    (repo / "public/manifest.json.sig").unlink(missing_ok=True)
+    subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", namespace, "-f", str(repo.parent / key), str(m)],
+                   check=True, capture_output=True)
+
+
+def allow(repo, *keys):
+    (repo / "allowed_signers").write_text("".join(
+        f'texcret-release namespaces="texcret-release" {(repo.parent / f"{k}.pub").read_text()}' for k in keys))
 
 
 def set_version(repo, version):
@@ -40,7 +39,7 @@ def set_version(repo, version):
     pp.write_text(re.sub(r'^version = ".*"', f'version = "{version}"', pp.read_text(), count=1, flags=re.M))
 
 
-def make(repo, version, tag=True, key="key one"):
+def make(repo, version, tag=True, key="one"):
     if release.js_version(repo) != version + "-dev":
         release.dev(repo, version)
     set_version(repo, version)
@@ -55,11 +54,9 @@ def make(repo, version, tag=True, key="key one"):
 
 
 @pytest.fixture
-def empty(tmp_path, monkeypatch):
-    (tmp_path / "bin").mkdir()
-    (tmp_path / "bin/minisign").write_text(MINISIGN)
-    (tmp_path / "bin/minisign").chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
+def empty(tmp_path):
+    for key in ("one", "two"):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ecdsa", "-N", "", "-f", str(tmp_path / key)], check=True)
     repo = tmp_path / "repo"
     shutil.copytree(ROOT / "public", repo / "public", ignore=shutil.ignore_patterns(".*", "manifest.json*"))
     for name in ("README.md", "pyproject.toml"):
@@ -67,8 +64,7 @@ def empty(tmp_path, monkeypatch):
     readme = release.URL_RE.sub(r"\1X.Y.Z\3", (repo / "README.md").read_text())
     (repo / "README.md").write_text(release.SRI_RE.sub(r"\1sha384-...\3", readme))
     (repo / "public/texcret.js").write_text(release.with_version(repo, "1.2.3-dev"))
-    (repo / "keys").mkdir()
-    (repo / "keys/a.pub").write_text("key one")
+    allow(repo, "one")
     git(tmp_path, "init", "-q", str(repo))
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "start")
@@ -132,16 +128,17 @@ CHANGES = {
     "new": lambda r: (r / "public/vendor/new.js").write_text(""),
     "manifest gone": lambda r: (r / "public/manifest.json").unlink(),
     "manifest": lambda r: (r / "public/manifest.json").open("a").write(" "),
-    "unsigned": lambda r: (r / "public/manifest.json.minisig").unlink(),
-    "comment": lambda r: (r / "public/manifest.json.minisig").write_text(
-        (r / "public/manifest.json.minisig").read_text().replace("texcret 1.2.3", "texcret 1.2.2")),
-    "signature": lambda r: sign(r, "another key"),
+    "unsigned": lambda r: (r / "public/manifest.json.sig").unlink(),
+    "namespace": lambda r: sign(r, namespace="git"),
+    "signature": lambda r: sign(r, "two"),
+    "signers": lambda r: (r / "allowed_signers").unlink(),
     "project": lambda r: set_version(r, "1.2.4"),
+    "list hash": lambda r: (r / "releases.txt").write_text("1.2.3 sha384-AAAA\n"),
     "list": lambda r: (r / "releases.txt").write_text(""),
     "readme url": lambda r: (r / "README.md").write_text((r / "README.md").read_text().replace("/v1.2.3/", "/v1.2.2/")),
     "readme hash": lambda r: (r / "README.md").write_text(re.sub('integrity="sha384-[^"]*', 'integrity="sha384-AAAA', (r / "README.md").read_text())),
 }
-IN_DEV = ["manifest gone", "manifest", "unsigned", "comment", "signature", "list", "readme url", "readme hash"]
+IN_DEV = ["manifest gone", "manifest", "unsigned", "namespace", "signature", "signers", "list hash", "list", "readme url", "readme hash"]
 
 
 @pytest.mark.parametrize("dev,change", [(d, c) for d in (False, True) for c in (IN_DEV if d else CHANGES)])
@@ -176,7 +173,7 @@ def test_site(repo, site):
     for v in ("1.2.3", "2.0.0"):
         m = json.loads((out / f"v{v}/manifest.json").read_text())
         assert m["version"] == v and {n: release.sha384((out / f"v{v}" / n).read_bytes()) for n in m["files"]} == m["files"]
-        assert (out / f"v{v}/manifest.json.minisig").exists()
+        assert (out / f"v{v}/manifest.json.sig").exists()
         assert not list((out / f"v{v}").glob("*.html"))  # old pages don't stay on the origin
     assert not list(out.glob("manifest*")) and (out / "demo.html").exists()
 
@@ -214,23 +211,22 @@ def test_a_changed_file_stops_the_deploy(repo, tmp_path):
 
 def test_signatures(repo, tmp_path, site):
     make(repo, "1.3.0")
-    (repo / "keys/a.pub").write_text("key two")  # replaced: the old releases don't verify
-    make(repo, "1.4.0", key="key two")
+    allow(repo, "two")  # replaced: the old releases don't verify
+    make(repo, "1.4.0", key="two")
     fails(repo, "not signed by any", tmp_path)
-    (repo / "keys/old.pub").write_text("key one")  # kept
+    allow(repo, "one", "two")  # kept
     assert len(list(site(repo).glob("v[0-9]*"))) == 3
-    for k in (repo / "keys").iterdir():
-        k.unlink()
-    fails(repo, "no keys", tmp_path)
+    (repo / "allowed_signers").write_text("")
+    fails(repo, "not signed by any", tmp_path)
 
 
 def test_site_verifies_the_tag_not_only_the_checkout(repo, tmp_path):
     make(repo, "1.3.0")
-    good = (repo / "public/manifest.json.minisig").read_text()
-    sign(repo, "stolen")
+    good = (repo / "public/manifest.json.sig").read_text()
+    sign(repo, "two")
     git(repo, "commit", "-qam", "x")
     git(repo, "tag", "-f", "1.3.0")
-    (repo / "public/manifest.json.minisig").write_text(good)
+    (repo / "public/manifest.json.sig").write_text(good)
     fails(repo, "not signed by any", tmp_path)
 
 
@@ -273,9 +269,53 @@ def test_prepare_drops_the_old_signature_and_writes_all_or_nothing(repo):
     (repo / "public/vendor/.DS_Store").unlink()
     assert before == {p: p.read_bytes() for p in repo.rglob("*") if p.is_file() and ".git" not in p.parts}
     release.prepare(repo)
-    assert not (repo / "public/manifest.json.minisig").exists()
+    assert not (repo / "public/manifest.json.sig").exists()
     with pytest.raises(ValueError, match="not signed"):
         release.check(repo)
+
+
+def test_prepare_refuses_versions_that_can_not_come_next(repo):
+    make(repo, "1.4.0")
+    listed = (repo / "releases.txt").read_text()
+    (repo / "public/texcret.js").write_text(release.with_version(repo, "1.3.0-dev"))
+    with pytest.raises(ValueError, match="not later"):
+        release.check(repo)
+    set_version(repo, "1.3.0")
+    with pytest.raises(ValueError, match="later release"):
+        release.prepare(repo)
+    git(repo, "tag", "-d", "1.4.0")
+    (repo / "releases.txt").write_text(listed.rstrip("\n") + " withdrawn\n")
+    set_version(repo, "1.4.0")
+    (repo / "public/texcret.js").write_text(release.with_version(repo, "1.4.0"))
+    with pytest.raises(ValueError, match="was withdrawn"):
+        release.prepare(repo)
+    with pytest.raises(ValueError, match="is withdrawn"):
+        release.check(repo)
+    (repo / "public/texcret.js").write_text("no version")
+    with pytest.raises(ValueError, match="exactly one VERSION"):
+        release.check(repo)
+
+
+def test_a_release_version_without_a_release(empty):
+    (empty / "public/texcret.js").write_text(release.with_version(empty, "1.2.3"))
+    with pytest.raises(ValueError, match="run prepare"):
+        release.check(empty)
+
+
+def test_symlinks_are_not_released(empty):
+    (empty / "public/vendor/x.js").symlink_to(empty / "README.md")
+    set_version(empty, "1.2.3")
+    with pytest.raises(ValueError, match="symlink"):
+        release.prepare(empty)
+
+
+def test_command_line(repo, monkeypatch, capsys):
+    monkeypatch.setattr(release, "ROOT", repo)
+    assert release.main(["check"]) == 0
+    (repo / "allowed_signers").unlink()
+    assert release.main(["check"]) == 1
+    assert "allowed_signers" in capsys.readouterr().err
+    assert release.main(["site"]) == 2
 
 
 @pytest.mark.parametrize("page", PAGES, ids=lambda p: p.name)

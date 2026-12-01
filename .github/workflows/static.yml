@@ -33,8 +33,6 @@ jobs:
           persist-credentials: false
       - name: Setup Pages
         uses: actions/configure-pages@v5
-      - name: Install minisign
-        run: sudo apt-get update -q && sudo apt-get install -yq minisign
       - name: Assemble the site
         run: python3 -I tools/release.py site _site
       - name: Upload artifact

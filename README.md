@@ -434,21 +434,23 @@ that matter.
 
 ### Verifying a release
 
-Each version has a `manifest.json` with the SHA-384 of every file, signed with [minisign](https://jedisct1.github.io/minisign/).
-The secret key is on the maintainer's computer and not in CI. The public key is `keys/texcret.pub` in this repository.
+Each version has a `manifest.json` with the SHA-384 of every file, signed with an SSH key.
+The private key is in the Secure Enclave of the maintainer's computer ([Secretive](https://secretive.dev)), not in CI, and
+can't be copied. The public key is in `allowed_signers` in this repository.
 Whoever controls the repository can change it and deploy, so get it once, compare it with another source if you can,
 and keep your copy: that is what later releases have to match.
 
     V=X.Y.Z; B=https://aleksandr.vin/texcret/v$V
-    curl -fO $B/manifest.json -fO $B/manifest.json.minisig
-    minisign -Vm manifest.json -p texcret.pub   # your copy
+    curl -fO $B/manifest.json -fO $B/manifest.json.sig
+    # allowed_signers: your copy
+    ssh-keygen -Y verify -f allowed_signers -I texcret-release -n texcret-release -s manifest.json.sig < manifest.json
     grep -E '"version"|"texcret.js"' manifest.json
     curl -f $B/texcret.js | openssl dgst -sha384 -binary | base64
 
 The version must be the one you asked for (an old release has a valid signature too), the two hashes must be the same,
 and equal to the `integrity` on your page. That covers the libraries too: `texcret.js` has their hashes. It
-shows nothing about what the server sends to others, so let `integrity` check it on every load. Ed25519 isn't post-quantum: a signature must be checked while that is good
-enough, and ML-DSA should replace it when minisign or a successor has it.
+shows nothing about what the server sends to others, so let `integrity` check it on every load. The signature (ECDSA P-256) isn't
+post-quantum: it proves something only while nobody can break that. ML-DSA should replace it once OpenSSH has it.
 
 ## Development
 
@@ -490,9 +492,14 @@ CI runs both suites on Gitea (`.gitea/workflows/ci.yml`).
 
 ### Releasing
 
-Once, make the signing key, commit `keys/texcret.pub`, and back up the secret key and its password offline:
+Once, create a key in Secretive, only for this and with "require authentication", and save its public key as
+`~/.ssh/texcret-release.pub`. Then commit what this writes:
 
-    mkdir -p keys && minisign -G -p keys/texcret.pub -s ~/.minisign/texcret.key
+    echo "texcret-release namespaces=\"texcret-release\" $(cut -d' ' -f1,2 ~/.ssh/texcret-release.pub)" >> allowed_signers
+
+`ssh-keygen` finds Secretive only through `SSH_AUTH_SOCK` (it ignores `IdentityAgent` in `~/.ssh/config`):
+
+    export SSH_AUTH_SOCK=~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh
 
 For each release:
 
@@ -500,7 +507,7 @@ For each release:
    version into `texcret.js`, the version and hash into this README, and writes `public/manifest.json` and a line
    in `releases.txt`.
 2. Sign it with the command `prepare` prints, run `uv run python tools/release.py check`, and commit everything,
-   `manifest.json.minisig` included.
+   `manifest.json.sig` included.
 3. Tag the merged commit `X.Y.Z` and release the CLI. Never move a released tag: pages that embed it would break.
 4. Deploy: `gh workflow run static.yml`. It publishes `texcret.js` and `vendor/` of every release in `releases.txt` at
    `/vX.Y.Z/`, and the current pages at the root. It stops if a tag, signature, hash or version is missing or wrong.
@@ -508,5 +515,5 @@ For each release:
 5. `uv run python tools/release.py dev <next version>`. Until then, CI refuses any change to the released files.
 
 To take a bad release down, add `withdrawn` to its line in `releases.txt` (pages that embed it stop working), and deploy.
-For a new signing key, add it to `keys/` and keep the old one, so that older releases still verify; if the old one was
-stolen, remove it and withdraw its releases.
+The key can't be backed up. For a new one (another Mac), add its line to `allowed_signers` and keep the old line, so that
+older releases still verify; if the old key was misused, remove its line and withdraw its releases.
