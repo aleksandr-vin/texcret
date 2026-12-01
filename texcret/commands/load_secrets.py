@@ -14,7 +14,7 @@ import typer
 from rich import print
 from rich.progress import track
 
-from texcret import prf
+from texcret import config, prf
 from texcret.utils import ensure_state, save_state
 
 
@@ -144,9 +144,19 @@ def load_secrets(
     timeout: float = typer.Option(
         3.0, help="Timeout (in minutes) for passkey bridge to respond back"
     ),
-    epoch: t.List[int] = typer.Option([prf.DEFAULT_EPOCH], min=0, max=2**32 - 1, help="Epoch(s) to load PRF keys for"),
+    epoch: t.List[int] = typer.Option(
+        None, min=0, max=2**32 - 1, help="Epoch(s) to load PRF keys for; the first is the current one (default: texcret.toml, then 1)"
+    ),
+    config_file: Path = config.CONFIG_OPTION,
+    no_config: bool = config.NO_CONFIG_OPTION,
 ):
     """Load secrets through the bridge interface."""
+    if not epoch:
+        try:
+            epoch = [config.resolve(config_file, no_config, None, None)[0]]
+        except ValueError as e:
+            typer.secho(str(e), fg="red")
+            raise typer.Exit(11) from None
     epoch = list(dict.fromkeys(epoch))
     if len(epoch) > prf.MAX_EPOCHS:
         raise typer.BadParameter(f"at most {prf.MAX_EPOCHS} epochs at once")

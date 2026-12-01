@@ -8,7 +8,7 @@ import typer
 from rich import print
 from rich.progress import track
 
-from texcret import blocks, passwords, prf, recipients, v3
+from texcret import blocks, config, passwords, prf, recipients, v3
 from texcret.utils import prep_secrets, has_blocks
 from texcret.constants import TEXCRET_BLOCK_RE
 
@@ -79,14 +79,14 @@ def process_texcret_blocks(
             if doc is None:
                 raise ValueError(
                     f"{in_path} has a document header none of the loaded epoch keys, secrets or passwords opens; "
-                    "use --recipients (new blocks get their own header) or --per-block, or detexcret it first"
+                    "use --recipients (new blocks get their own header) or --per-block, or `texcret rotate` it first"
                 )
             supported = sum(r.supported for r in old_header.obj.recipients)
             if supported != n_recips:
                 typer.secho(
                     f"Warning: new blocks keep the document's {supported} existing recipient(s), "
                     f"not the {n_recips} loaded now. To change who can read {in_path}, "
-                    "detexcret it and texcret it again.",
+                    "`texcret rotate` it.",
                     fg="yellow",
                 )
             recips = old_header.obj.recipients
@@ -94,22 +94,21 @@ def process_texcret_blocks(
             if epoch is not None and old_epochs - {epoch}:
                 raise ValueError(
                     f"its document header is for epoch {', '.join(map(str, sorted(old_epochs)))}, not "
-                    f"{epoch}; detexcret it and texcret it again, or pass --epoch"
+                    f"{epoch}; `texcret rotate` it, or pass --epoch"
                 )
             hashes = {r.cred_hash for r in recips if r.epoch is not None}
             left_out = {s.cred_hash for s in write_secrets if isinstance(s, v3.PrfKey)} - hashes
             if left_out:
                 typer.secho(
                     f"WARNING: {len(left_out)} loaded credential(s) are not in {in_path}'s document header and "
-                    "will NOT open the new blocks. To add them, detexcret the file and texcret it again.",
+                    "will NOT open the new blocks. To add them, `texcret rotate` the file.",
                     fg="red",
                 )
             opening_pws = [p for p in used_passwords if opens(old_header.obj, p)]
             if len(opening_pws) < len(used_passwords):
                 typer.secho(
                     f"WARNING: {len(used_passwords) - len(opening_pws)} loaded password(s) are not in {in_path}'s "
-                    "document header and will NOT open the new blocks. To add them, detexcret the file and "
-                    "texcret it again.",
+                    "document header and will NOT open the new blocks. To add them, `texcret rotate` the file.",
                     fg="red",
                 )
             check_passwords(opening_pws)
@@ -117,7 +116,7 @@ def process_texcret_blocks(
                 typer.secho(
                     f"WARNING: {in_path}'s document header has a PBKDF2 password recipient from before Argon2id. "
                     "New blocks are only as safe as that password, and its strength can't be checked here. "
-                    "To re-wrap it, detexcret the file and texcret it again.",
+                    "To re-wrap it, `texcret rotate` the file.",
                     fg="red",
                 )
         else:
@@ -191,7 +190,9 @@ def texcret(
     security_key: bool = typer.Option(
         False, "--security-key", help="Also use this origin's PRF credentials on the plugged-in security key"
     ),
-    epoch: int = typer.Option(prf.DEFAULT_EPOCH, min=0, max=2**32 - 1, help="Current epoch: PRF keys to encrypt for"),
+    epoch: int = typer.Option(
+        None, min=0, max=2**32 - 1, help=f"Current epoch: PRF keys to encrypt for (default: texcret.toml, then {prf.DEFAULT_EPOCH})"
+    ),
     pretty: bool = typer.Option(True, help="Produce a pretty-looking base64"),
     per_block: bool = typer.Option(
         False,
@@ -204,7 +205,7 @@ def texcret(
         exists=True,
         dir_okay=False,
         readable=True,
-        help="File of public keys to encrypt for. Alone, it needs no stored secrets, password or security key",
+        help="File of public keys to encrypt for (default: from texcret.toml). Alone, it needs no stored secrets, password or security key",
     ),
     recipients_fingerprint: str = typer.Option(
         None,
@@ -217,11 +218,14 @@ def texcret(
     hibp: bool = typer.Option(
         False, "--hibp", help="Also refuse passwords found in Have I Been Pwned (sends a 5-hex-digit SHA-1 prefix)"
     ),
+    config_file: Path = config.CONFIG_OPTION,
+    no_config: bool = config.NO_CONFIG_OPTION,
 ):
     """Texcretize files."""
 
     # first, so that a changed recipients file is noticed even when nothing needs encrypting
     try:
+        epoch, recipients_file = config.resolve(config_file, no_config, epoch, recipients_file)
         public_keys = recipients.prepare(recipients_file, recipients_fingerprint, typer.echo)
     except ValueError as e:
         typer.secho(str(e), fg="red")

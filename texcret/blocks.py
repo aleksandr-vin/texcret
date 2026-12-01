@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from texcret import v3
 from texcret.constants import TEXCRETED_BLOCK_RE
+from texcret.utils import open_blob
 
 
 def to_markdown(blob: bytes, pretty: bool = True) -> str:
@@ -43,3 +44,52 @@ def scan(text: str) -> t.List[Found]:
             f.obj, f.error = None, str(e)
         out.append(f)
     return out
+
+
+Docs = t.Dict[bytes, t.Optional[v3.Doc]]  # document ID -> the unlocked document, None if it can't be opened
+
+
+def unlock_headers(
+    found: t.Sequence[Found], secrets: t.Sequence[v3.Secret], passwords: t.Sequence[str], warn: t.Callable[[str], None]
+) -> Docs:
+    """Unlock document headers; their blocks need the document key.
+
+    Same rule as the browser: identical copies of a header are fine, two different headers for one
+    document make all of its blocks fail.
+    """
+    docs: Docs = {}
+    header_bytes: t.Dict[bytes, bytes] = {}
+    for f in (f for f in found if f.is_header):
+        doc_id = f.obj.doc_id
+        if doc_id in header_bytes:
+            if header_bytes[doc_id] != f.blob:
+                warn("Conflicting document headers; their blocks are left as is.")
+                docs[doc_id] = None
+            continue
+        header_bytes[doc_id] = f.blob
+        try:
+            docs[doc_id] = v3.unlock_doc(f.obj, secrets, passwords)
+        except ValueError as e:
+            warn(f"Document header rejected: {e}; its blocks are left as is.")
+            docs[doc_id] = None
+            continue
+        if docs[doc_id] is None:
+            warn("No loaded secret opens a document header; its blocks are left as is.")
+    return docs
+
+
+def open_block(f: Found, docs: Docs, secrets: t.Sequence[v3.Secret], passwords: t.Sequence[str]) -> bytes:
+    """Plaintext of anything but a header. ValueError says why it can't be opened."""
+    if f.obj is None:
+        raise ValueError(f.error or "unreadable")
+    if f.is_doc_block:
+        doc = docs.get(f.obj.doc_id)
+        if doc is None:
+            if f.obj.doc_id not in docs:
+                raise ValueError("its document header is missing")
+            raise ValueError("its document header could not be opened")
+        return doc.open_block(f.obj)
+    res = open_blob(f.blob, secrets, passwords)
+    if res is None:
+        raise ValueError("no matching secret")
+    return res[1]

@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import re
 import sys
 import typing as t
 import unicodedata
@@ -56,9 +57,15 @@ def load(path: Path) -> t.List[v3.PublicKey]:
             continue
         label = (fields[1] if len(fields) > 1 else comment).strip()
         try:
-            keys.setdefault(parse(fields[0], label))
+            key = parse(fields[0], label)
+            # `texcret public-key` and enroll.html end the line with the key ID: a key swapped under
+            # its old ID must not pass a quick review
+            for note in (comment.strip(), label):
+                if re.fullmatch("[0-9a-fA-F]{16}", note) and note.lower() != key.id.hex():
+                    raise ValueError(f"the key ID is {key.id.hex()}, not {note}")
         except ValueError as e:
             raise ValueError(f"{path}:{n}: {e}") from None
+        keys.setdefault(key)
     if not keys:
         raise ValueError(f"{path}: no recipients")
     return list(keys)

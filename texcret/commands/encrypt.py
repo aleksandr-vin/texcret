@@ -5,7 +5,7 @@ import typer
 from rich import print
 from rich.progress import track
 
-from texcret import passwords, prf, recipients, v3
+from texcret import config, passwords, prf, recipients, v3
 from texcret.utils import prep_secrets
 
 
@@ -25,14 +25,16 @@ def encrypt(
     security_key: bool = typer.Option(
         False, "--security-key", help="Also use this origin's PRF credentials on the plugged-in security key"
     ),
-    epoch: int = typer.Option(prf.DEFAULT_EPOCH, min=0, max=2**32 - 1, help="Current epoch: PRF keys to encrypt for"),
+    epoch: int = typer.Option(
+        None, min=0, max=2**32 - 1, help=f"Current epoch: PRF keys to encrypt for (default: texcret.toml, then {prf.DEFAULT_EPOCH})"
+    ),
     recipients_file: Path = typer.Option(
         None,
         "--recipients",
         exists=True,
         dir_okay=False,
         readable=True,
-        help="File of public keys to encrypt for. Alone, it needs no stored secrets, password or security key",
+        help="File of public keys to encrypt for (default: from texcret.toml). Alone, it needs no stored secrets, password or security key",
     ),
     recipients_fingerprint: str = typer.Option(
         None,
@@ -45,9 +47,12 @@ def encrypt(
     hibp: bool = typer.Option(
         False, "--hibp", help="Also refuse passwords found in Have I Been Pwned (sends a 5-hex-digit SHA-1 prefix)"
     ),
+    config_file: Path = config.CONFIG_OPTION,
+    no_config: bool = config.NO_CONFIG_OPTION,
 ):
     """Encrypt files."""
     try:
+        epoch, recipients_file = config.resolve(config_file, no_config, epoch, recipients_file)
         public_keys = recipients.prepare(recipients_file, recipients_fingerprint, typer.echo)
     except ValueError as e:
         typer.secho(str(e), fg="red")
