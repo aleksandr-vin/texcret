@@ -8,6 +8,11 @@
 
 (() => { // not indented, to keep the history readable
 
+if (window.Texcret && window.Texcret.VERSION) { // a second copy would take the first one's place
+  console.log(`Texcret ${window.Texcret.VERSION} is already loaded.`);
+  return;
+}
+
 // What we use of the platform, taken before any later script can replace it: load this script first,
 // and not deferred. It helps only with a Content-Security-Policy (see the README): a script that
 // runs before this one, or shares the page with it, can still reach everything.
@@ -26,22 +31,30 @@ const native = (() => {
   });
 })();
 
-const script = typeof document !== "undefined" && document.currentScript || null; // null in a module or bundle
-const attr = (name) => (script && script.dataset ? script.dataset[name] : undefined);
+// null in a module or bundle; something else if the page's HTML has an element of that name
+const current = typeof document !== "undefined" && document.currentScript || null;
+const clobbered = current !== null && typeof HTMLScriptElement === "function" && !(current instanceof HTMLScriptElement);
+const script = clobbered ? null : current;
+const attr = (name, selector) => {
+  if (script) return script.dataset && script.dataset[name];
+  const tag = typeof document !== "undefined" && document.querySelector && document.querySelector(`script[${selector}]`);
+  return tag ? tag.dataset[name] : undefined;
+};
 
 // Why nothing may run on this page, or null.
 const refusal = (() => {
   if (window.isSecureContext === false) return "the page is not served securely (HTTPS)";
   if (window.top !== window.self) return "the page is inside a frame";
-  const origins = attr("texcretOrigin"); // <script data-texcret-origin="https://a.example https://b.example">
+  if (clobbered) return "the page has an element named currentScript";
+  const origins = attr("texcretOrigin", "data-texcret-origin"); // <script data-texcret-origin="https://a.example https://b.example">
   if (origins !== undefined && !origins.split(/\s+/).includes(location.origin)) {
     return `the page is on ${location.origin}, not where it belongs`;
   }
   return null;
 })();
 
-// For pages that enforce Trusted Types: the policy can't be reached from outside, and is only
-// used for the URLs of our own vendored files.
+// For pages that enforce Trusted Types: for the vendored files. It doesn't check the URLs (they depend
+// on vendorBase); script-src limits them.
 const trusted = (() => {
   try {
     return window.trustedTypes ? window.trustedTypes.createPolicy("texcret", { createScriptURL: (u) => u }) : null;
@@ -49,6 +62,8 @@ const trusted = (() => {
     return null; // the page's policy doesn't allow it; matters only if it also enforces Trusted Types
   }
 })();
+
+let magicStarted = false;
 
 window.Texcret = {
   VERSION: "0.8.0-dev", // set by tools/release.py
@@ -273,10 +288,7 @@ window.Texcret = {
   // Why texcret won't run on this page (insecure, framed, or on another origin), or null.
   get refused() { return refusal; },
 
-  _refuse() {
-    if (refusal) this.log(`❌ Texcret won't run here: ${refusal}.`);
-    return refusal !== null;
-  },
+  _refuse() { if (refusal) this.log(`❌ Texcret won't run here: ${refusal}.`); },
 
   _loaded() {
     return this._secretsB64.length + this._prfKeys.length + this._passwords.length + (this._kemKeys.length ? 1 : 0);
@@ -418,7 +430,7 @@ window.Texcret = {
 
   // Create a credential with PRF and load its key for the current epoch.
   async registerPrfCredential(onLoaded, { keepRaw = false, epochs = [], exact = false, kem = false } = {}) {
-    if (this._refuse()) return;
+    if (refusal) return this._refuse();
     if (!this.rp || !this.user) {
       this.log("❌ Registration impossible, set RP and user first.");
       return;
@@ -470,7 +482,7 @@ window.Texcret = {
    * epochs the page doesn't use with it are not asked for. `exact`: only `epochs`. `kem`: also the
    * X-Wing secret key (one more touch). Resolves to the X-Wing public key then. */
   async authenticate(onLoaded, { epochs = [], exact = false, keepRaw = false, legacy = true, kem = false, allowCredentials } = {}) {
-    if (this._refuse()) return;
+    if (refusal) return this._refuse();
     const users = epochs instanceof Map ? epochs : new Map([...epochs].map((e) => [e, null]));
     // "kem" stands for the X-Wing seed
     let todo = [...new Set([...(exact && (users.size || kem) ? [] : [this.epoch]), ...users.keys()])];
@@ -586,7 +598,8 @@ window.Texcret = {
 
   // ---- Store password
   async loadPassword(password, onOk, onError) {
-    if (this._refuse()) {
+    if (refusal) {
+      this._refuse();
       onError && onError(`❌ Password not loaded: ${refusal}.`);
       return;
     }
@@ -1080,7 +1093,7 @@ window.Texcret = {
   /* ====== Encrypt flow: always writes a v3 sealed blob ====== */
   // passwordsOnly: leave PRF keys out (the bridge page, whose CLI opens it with a password)
   async encrypt(pt, name, opts = {}) {
-    if (this._refuse()) return;
+    if (refusal) return this._refuse();
     if (this._loaded() === 0 && this._dropped.size === 0) {
       this.log("❌ No secrets loaded. Will not encrypt anything.");
       return;
@@ -1139,7 +1152,7 @@ window.Texcret = {
    * header, which unlocks its blocks), or undefined on failure.
    */
   async decrypt(data) {
-    if (this._refuse()) return;
+    if (refusal) return this._refuse();
     if (!this.isV3(data)) return this.decryptV2(data);
     try {
       const res = await this._decryptV3(data);
@@ -1155,7 +1168,7 @@ window.Texcret = {
 
   /* ====== Legacy v2 decrypt (tries all secrets & recipients) ====== */
   async decryptV2(data) {
-    if (this._refuse()) return;
+    if (refusal) return this._refuse();
     try {
       const { dataIv, name, recipients, bodyOffset } = this.parseHeaderV2(data);
       const ct = data.slice(bodyOffset);
@@ -1241,7 +1254,7 @@ window.Texcret = {
 
   /* ====== Decrypt text content of all .texcreted elements ====== */
   async decretex(nodes) {
-    if (this._refuse()) return;
+    if (refusal) return this._refuse();
     const base64Pattern = this.base64Pattern();
     const texts = nodes.flatMap((n) => [...(n.nodeValue || "").matchAll(base64Pattern)].map((m) => m[0]));
     const epochs = this.epochsIn(texts), kem = this.needsKem(texts);
@@ -1403,7 +1416,9 @@ window.Texcret = {
 
   /* ====== Magic: find all nodes that contain WUtMQjIA.... texcrets and add click-callback to decretex them ====== */
   async magic() {
-    if (this._refuse()) return;
+    if (refusal) return this._refuse();
+    if (magicStarted) return;
+    magicStarted = true;
     let self = this;
     let isAltPressed = false;
 
@@ -1455,7 +1470,7 @@ window.Texcret = {
 if (window.Texcret.vendorBase && !refusal) window.Texcret.preload(["argon2", "xwing"]);
 
 // <script data-texcret-auto>: no inline onload needed, so the page's policy can forbid inline scripts.
-if (attr("texcretAuto") !== undefined) {
+if (attr("texcretAuto", "data-texcret-auto") !== undefined) {
   const T = window.Texcret;
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => T.magic());
   else T.magic();

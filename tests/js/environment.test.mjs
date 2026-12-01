@@ -36,7 +36,7 @@ test("a refusal can't be lifted and stops every entry point", async () => {
     window: { isSecureContext: false }, globals: { navigator: { credentials: { get: touch, create: touch } } },
   });
   assert.throws(() => { T.refused = null; }, TypeError); // strict mode: only a getter
-  T.setRPName = () => {};
+  T._refuse = () => { logs.push("won't run here"); }; // replacing it changes nothing
   T.rp = { id: "x" };
   T.user = { name: "u" };
   let error;
@@ -91,7 +91,7 @@ test("crypto and WebAuthn functions replaced later are not used", async () => {
 test("texcret.js uses the platform's crypto only through what it captured", () => {
   const src = readFileSync(new URL("../../public/texcret.js", import.meta.url), "utf8");
   const body = src.slice(src.indexOf("window.Texcret = {"));
-  assert.doesNotMatch(body, /(?<![\w.])(crypto|navigator)\.|new Text(En|De)coder|(?<![\w.])(atob|btoa)\(/);
+  assert.doesNotMatch(body, /\b(crypto|navigator)\b(?!")|new Text(En|De)coder|(?<![\w.])(atob|btoa)\(/);
 });
 
 test("data-texcret-auto starts magic once the page is there, and not without it", () => {
@@ -124,4 +124,31 @@ test("vendored scripts get a trusted URL where there are Trusted Types", async (
 test("works where the policy forbids our Trusted Types policy but doesn't enforce any", () => {
   const { Texcret } = loadTexcret({ window: { trustedTypes: { createPolicy() { throw new TypeError("no"); } } } });
   assert.equal(Texcret.refused, null);
+});
+
+test("a second copy leaves the first one alone, and magic starts once", async () => {
+  const window = {};
+  let keydowns = 0;
+  const globals = { document: doc({}, { addEventListener: (n) => { if (n === "keydown") keydowns++; }, body: {}, createTreeWalker: () => ({ nextNode: () => null }) }),
+    NodeFilter: {}, setTimeout: (f) => f() };
+  const { Texcret } = loadTexcret({ window, globals });
+  assert.equal(loadTexcret({ window, globals }).Texcret, Texcret);
+  await Promise.all([Texcret.magic(), Texcret.magic()]);
+  assert.equal(keydowns, 1);
+});
+
+test("a module or bundle finds its attributes on the script tag", () => {
+  const tag = { dataset: { texcretOrigin: "https://a.example" } };
+  const document = doc({}, { currentScript: null, querySelector: (q) => (q === "script[data-texcret-origin]" ? tag : null) });
+  const on = (origin) => loadTexcret({ globals: { document, location: { origin } } }).Texcret.refused;
+  assert.equal(on("https://a.example"), null);
+  assert.match(on("https://b.example"), /not where it belongs/);
+});
+
+test("refuses when the page's HTML stands in for document.currentScript", () => {
+  class HTMLScriptElement {}
+  const el = (o) => Object.assign(o, { src: "", dataset: {} });
+  const on = (currentScript) => loadTexcret({ globals: { HTMLScriptElement, document: doc({}, { currentScript }) } }).Texcret.refused;
+  assert.match(on(el({})), /currentScript/);
+  assert.equal(on(el(new HTMLScriptElement())), null);
 });

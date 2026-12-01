@@ -36,7 +36,7 @@ $("#user-email").value = userEmail;
 
 async function init() {
   Texcret.log = log;
-  if (Texcret._refuse()) return;
+  if (Texcret.refused) return Texcret._refuse();
 
   Texcret.setRPName("Tex(t Se)cret");
 

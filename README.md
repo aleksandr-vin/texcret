@@ -414,37 +414,40 @@ So keep old ciphertext from spreading:
 Whatever script runs on the page when you decrypt can read the result, and can use a security key you touch for it.
 So the page must run nothing else:
 
-- **Content-Security-Policy** (CSP): the policy above lets only texcret's scripts run, and nothing be sent anywhere.
-  Add only what your page needs. `'wasm-unsafe-eval'` is for Argon2id; it doesn't allow JavaScript's `eval`. The
+- **Content-Security-Policy** (CSP): the policy above lets only texcret's scripts run, and blocks the usual ways to
+  send data elsewhere. It can't stop a script that runs anyway from opening another page with the text in its URL. Add only what your page needs. `'wasm-unsafe-eval'` is for Argon2id; it doesn't allow JavaScript's `eval`. The
   `<meta>` must come before any script. If you can set HTTP headers, send the policy as one too, with
   `frame-ancestors 'none'`, which a `<meta>` can't express.
 - **Trusted Types** (the last two directives) keep strings from becoming scripts, in browsers that have them; others
   ignore them.
 - **Checks in `texcret.js`**: it refuses to load keys, encrypt or decrypt if the page isn't secure (HTTPS), is inside
-  a frame, or, with `data-texcret-origin` (a list separated by spaces), is on another origin, such as an archive's copy.
-  A bundled or `type="module"` copy can't see that attribute.
+  a frame, or, with `data-texcret-origin` (a list separated by spaces), is on another origin. Archives that rewrite
+  scripts can get around that.
 - **Early references**: it takes the browser's crypto and WebAuthn functions when it loads, so that a later script
   can't replace them. That needs it to be the first script and not deferred.
 
 The last two are only a second line: without a CSP, a script on the page can undo them, or remove `texcret.js`
-altogether. They also don't help if the page itself is replaced. Out of scope are browser extensions that can access the
+altogether. They also don't help if the page itself is replaced. The pages on https://aleksandr.vin/texcret/ itself
+(demo, bridge, enrollment) are not signed, and change with every deploy: host your own copy if that matters. Out of scope are browser extensions that can access the
 page, and a compromised browser or operating system: use a clean browser profile, without extensions, for texcrets
 that matter.
 
 ### Verifying a release
 
 Each version has a `manifest.json` with the SHA-384 of every file, signed with [minisign](https://jedisct1.github.io/minisign/).
-The secret key is on the maintainer's computer and not in CI. Take the public key, `minisign.pub`, from this repository
-and keep it: one that comes from the same place as the files proves nothing.
+The secret key is on the maintainer's computer and not in CI. The public key is `keys/texcret.pub` in this repository.
+Whoever controls the repository can change it and deploy, so get it once, compare it with another source if you can,
+and keep your copy: that is what later releases have to match.
 
     V=X.Y.Z; B=https://aleksandr.vin/texcret/v$V
     curl -fO $B/manifest.json -fO $B/manifest.json.minisig
-    minisign -Vm manifest.json -p minisign.pub
+    minisign -Vm manifest.json -p texcret.pub   # your copy
     grep -E '"version"|"texcret.js"' manifest.json
     curl -f $B/texcret.js | openssl dgst -sha384 -binary | base64
 
 The version must be the one you asked for (an old release has a valid signature too), the two hashes must be the same,
-and equal to the `integrity` on your page. Ed25519 isn't post-quantum: a signature must be checked while that is good
+and equal to the `integrity` on your page. That covers the libraries too: `texcret.js` has their hashes. It
+shows nothing about what the server sends to others, so let `integrity` check it on every load. Ed25519 isn't post-quantum: a signature must be checked while that is good
 enough, and ML-DSA should replace it when minisign or a successor has it.
 
 ## Development
@@ -487,16 +490,23 @@ CI runs both suites on Gitea (`.gitea/workflows/ci.yml`).
 
 ### Releasing
 
-Once, make the signing key, commit `minisign.pub`, and back up the secret key and its password offline:
+Once, make the signing key, commit `keys/texcret.pub`, and back up the secret key and its password offline:
 
-    minisign -G -p minisign.pub -s ~/.minisign/texcret.key
+    mkdir -p keys && minisign -G -p keys/texcret.pub -s ~/.minisign/texcret.key
 
 For each release:
 
 1. Set the version in `pyproject.toml`, run `uv lock`, then `uv run python tools/release.py prepare`. It puts the
-   version into `texcret.js`, the version and hash into this README, and writes `public/manifest.json`.
-2. Sign it with the command `prepare` prints, and commit everything, `manifest.json.minisig` included.
+   version into `texcret.js`, the version and hash into this README, and writes `public/manifest.json` and a line
+   in `releases.txt`.
+2. Sign it with the command `prepare` prints, run `uv run python tools/release.py check`, and commit everything,
+   `manifest.json.minisig` included.
 3. Tag the merged commit `X.Y.Z` and release the CLI. Never move a released tag: pages that embed it would break.
-4. Deploy: `gh workflow run static.yml`. It publishes every signed release at `/vX.Y.Z/` and the current pages at the root,
-   and stops if a signature, a hash or a version is wrong.
+4. Deploy: `gh workflow run static.yml`. It publishes `texcret.js` and `vendor/` of every release in `releases.txt` at
+   `/vX.Y.Z/`, and the current pages at the root. It stops if a tag, signature, hash or version is missing or wrong.
+   These checks are against mistakes; whoever can change this repository can change them.
 5. `uv run python tools/release.py dev <next version>`. Until then, CI refuses any change to the released files.
+
+To take a bad release down, add `withdrawn` to its line in `releases.txt` (pages that embed it stop working), and deploy.
+For a new signing key, add it to `keys/` and keep the old one, so that older releases still verify; if the old one was
+stolen, remove it and withdraw its releases.

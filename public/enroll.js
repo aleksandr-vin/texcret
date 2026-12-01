@@ -3,7 +3,7 @@ const log = (...a) => { $("#log").textContent += a.join(" ") + "\n"; };
 
 async function init() {
   Texcret.log = log;
-  if (Texcret._refuse()) return;
+  if (Texcret.refused) return Texcret._refuse();
   Texcret.setRPName("Tex(t Se)cret");
 
   // run() gives the public key, or undefined if it was cancelled or failed

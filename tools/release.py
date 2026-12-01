@@ -1,50 +1,58 @@
-"""Prepare and check a release of the browser files (README, "Releasing").
+"""Prepare, check and deploy releases of the browser files (README, "Releasing").
 
-    uv run python tools/release.py prepare              version from pyproject.toml into texcret.js, README, public/manifest.json
-    uv run python tools/release.py check [DIR [TAG]]    nothing has changed since `prepare` (CI; the deploy does it for every tag)
-    uv run python tools/release.py dev X.Y.Z            open the next version: the released files may change again
+    uv run python tools/release.py prepare        version from pyproject.toml into texcret.js, README,
+                                                  public/manifest.json and releases.txt
+    uv run python tools/release.py check          all of these agree (CI does it too)
+    uv run python tools/release.py dev X.Y.Z      open the next version: the released files may change again
+    uv run python tools/release.py site NEW_DIR   assemble the site: public/ and, at vX.Y.Z/, every release
 
-The manifest lists the SHA-384 of every published file; it is signed by hand with minisign.
+A release is texcret.js and vendor/. Its manifest lists their SHA-384 and is signed by hand with minisign.
+releases.txt pins every manifest ("X.Y.Z sha384-..."), so that a release can't change or vanish unnoticed;
+"withdrawn" after a line takes that release off the site. keys/*.pub are the current and former keys.
 """
 
 import base64
 import hashlib
+import io
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MANIFEST, SIGNATURE = "manifest.json", "manifest.json.minisig"
+MANIFEST, SIGNATURE, LIST = "manifest.json", "manifest.json.minisig", "releases.txt"
 VERSION_RE = re.compile(r'^(  VERSION: ")([^"]*)(")', re.M)
-RELEASE_RE = re.compile(r"\d+\.\d+\.\d+")
-URL_RE = re.compile(r"(https://aleksandr\.vin/texcret/v)(X\.Y\.Z|\d+\.\d+\.\d+)(/)")
+RELEASE_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+URL_RE = re.compile(r"(https://aleksandr\.vin/texcret/v)(X\.Y\.Z|[0-9]+\.[0-9]+\.[0-9]+)(/)")
 SRI_RE = re.compile(r'(src="https://aleksandr\.vin/texcret/v[^"]*/texcret\.js"\s+integrity=")(sha384-[^"]*)(")')
 
 
-def digest(path: Path) -> str:
-    return "sha384-" + base64.b64encode(hashlib.sha384(path.read_bytes()).digest()).decode()
+def sha384(data: bytes) -> str:
+    return "sha384-" + base64.b64encode(hashlib.sha384(data).digest()).decode()
+
+
+def order(version: str) -> tuple:
+    if not RELEASE_RE.fullmatch(version):
+        raise ValueError(f"{version!r} is not X.Y.Z")
+    return tuple(map(int, version.split(".")))
 
 
 def files(public: Path) -> dict:
+    """What is released: path -> SHA-384."""
     out = {}
-    paths = sorted(public.rglob("*"))
-    if (public.parent / ".git").exists():  # not what git ignores (editor and tool leftovers)
-        listed = subprocess.run(
-            ["git", "-C", str(public), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-            capture_output=True, check=True, text=True,
-        ).stdout
-        paths = [public / name for name in sorted(filter(None, listed.split("\0")))]
-    for p in paths:
+    for p in [public / "texcret.js", public / "vendor", *sorted((public / "vendor").rglob("*"))]:
         name = p.relative_to(public).as_posix()
         if p.is_symlink():
             raise ValueError(f"{name} is a symlink")
-        if p.is_file() and name not in (MANIFEST, SIGNATURE):
-            if any(part.startswith(".") for part in p.relative_to(public).parts):
-                raise ValueError(f"{name}: hidden files are not released")
-            out[name] = digest(p)
+        if any(part.startswith(".") for part in p.relative_to(public).parts):
+            raise ValueError(f"{name}: hidden files are not released")
+        if p.is_file():
+            out[name] = sha384(p.read_bytes())
     return out
 
 
@@ -55,77 +63,177 @@ def js_version(root: Path) -> str:
     return found[0][1]
 
 
-def set_js_version(root: Path, version: str) -> None:
-    path = root / "public/texcret.js"
+def with_version(root: Path, version: str) -> str:
     js_version(root)
-    path.write_text(VERSION_RE.sub(rf"\g<1>{version}\g<3>", path.read_text(encoding="utf-8")), encoding="utf-8")
+    return VERSION_RE.sub(rf"\g<1>{version}\g<3>", (root / "public/texcret.js").read_text(encoding="utf-8"))
 
 
 def project_version(root: Path) -> str:
     return tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 
 
+def releases(root: Path) -> dict:
+    """version -> (SHA-384 of its manifest, is it withdrawn), oldest first."""
+    out = {}
+    path = root / LIST
+    for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else []:
+        fields = line.split()
+        if len(fields) not in (2, 3) or fields[2:] not in ([], ["withdrawn"]) or not fields[1].startswith("sha384-"):
+            raise ValueError(f"{LIST}: bad line {line!r}")
+        if out and order(fields[0]) <= order(list(out)[-1]):
+            raise ValueError(f"{LIST}: {fields[0]} is out of order")
+        order(fields[0])
+        out[fields[0]] = (fields[1], len(fields) == 3)
+    return out
+
+
+def git(root: Path, *args: str) -> bytes:
+    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True)
+    if r.returncode:
+        raise ValueError(f"git {args[0]} failed: {r.stderr.decode(errors='replace').strip()}")
+    return r.stdout
+
+
 def prepare(root: Path) -> str:
     version = project_version(root)
-    if not RELEASE_RE.fullmatch(version):
-        raise ValueError(f"pyproject.toml has version {version!r}, not X.Y.Z")
-    set_js_version(root, version)
-    readme = root / "README.md"
-    text = readme.read_text(encoding="utf-8")
-    text = URL_RE.sub(rf"\g<1>{version}\g<3>", text)
-    text = SRI_RE.sub(lambda m: m[1] + digest(root / "public/texcret.js") + m[3], text)
-    readme.write_text(text, encoding="utf-8")
-    manifest = {"version": version, "files": files(root / "public")}
-    (root / "public" / MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
+    order(version)
+    if js_version(root) not in (version, version + "-dev"):
+        raise ValueError(f"pyproject.toml has {version}, texcret.js {js_version(root)}: bump the one, or run dev")
+    if (root / ".git").exists() and git(root, "tag", "--list", version).strip():
+        raise ValueError(f"{version} is already tagged; a release never changes")
+    known = releases(root)
+    if any(order(v) > order(version) for v in known):
+        raise ValueError(f"{LIST} already has a later release than {version}")
+    if known.get(version, ("", False))[1]:
+        raise ValueError(f"{version} was withdrawn")
+    js = with_version(root, version)
+    listed = {**files(root / "public"), "texcret.js": sha384(js.encode())}
+    readme = URL_RE.sub(rf"\g<1>{version}\g<3>", (root / "README.md").read_text(encoding="utf-8"))
+    readme = SRI_RE.sub(lambda m: m[1] + listed["texcret.js"] + m[3], readme)
+    manifest = (json.dumps({"version": version, "files": listed}, indent=1) + "\n").encode()
+    known[version] = (sha384(manifest), False)
+    # nothing is written before everything above went well
+    (root / "public/texcret.js").write_bytes(js.encode())
+    (root / "README.md").write_bytes(readme.encode())
+    (root / "public" / MANIFEST).write_bytes(manifest)
     (root / "public" / SIGNATURE).unlink(missing_ok=True)  # of another manifest
+    (root / LIST).write_text("".join(f"{v} {h}{' withdrawn' * w}\n" for v, (h, w) in known.items()), encoding="utf-8")
     return version
 
 
-def check(root: Path, tag: str | None = None) -> list:
-    """What is wrong with a release; [] if nothing is."""
-    version, bad = js_version(root), []
-    if tag not in (None, version):
-        bad.append(f"tagged {tag}, but texcret.js has {version}")
-    if not RELEASE_RE.fullmatch(version):
-        return [f"texcret.js has version {version!r}: not a release"]
-    if project_version(root) != version:
-        bad.append(f"pyproject.toml has {project_version(root)}, texcret.js {version}")
-    try:
-        manifest = json.loads((root / "public" / MANIFEST).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        return [*bad, f"{MANIFEST}: {type(e).__name__}"]
-    if manifest != {"version": version, "files": files(root / "public")}:
-        bad.append(f"{MANIFEST} is not for these files")
-    if tag is not None:
-        return bad  # an old release's README was checked when it was made
+def dev(root: Path, version: str) -> None:
+    known = releases(root)
+    if known and order(version) <= order(list(known)[-1]):
+        raise ValueError(f"{version} is not later than {list(known)[-1]}")
+    order(version)
+    (root / "public/texcret.js").write_bytes(with_version(root, version + "-dev").encode())
+
+
+def verify(root: Path, public: Path) -> None:
+    keys = sorted((root / "keys").glob("*.pub"))
+    if not keys:
+        raise ValueError("no keys/*.pub to verify signatures with")
+    for key in keys:
+        r = subprocess.run(["minisign", "-V", "-q", "-p", str(key), "-m", str(public / MANIFEST)], capture_output=True)
+        if r.returncode == 0:
+            return
+    raise ValueError(f"{MANIFEST} is not signed by any of keys/*.pub")
+
+
+def check_release(public: Path, version: str, pinned: str) -> None:
+    data = (public / MANIFEST).read_bytes()
+    if sha384(data) != pinned:
+        raise ValueError(f"{version}: {MANIFEST} is not the one in {LIST}")
+    if json.loads(data) != {"version": version, "files": files(public)}:
+        raise ValueError(f"{version}: {MANIFEST} is not for these files")
+
+
+def check(root: Path) -> None:
+    """ValueError unless the last release, the README and, if it isn't in development, this tree agree."""
+    known, version = releases(root), js_version(root)
     text = (root / "README.md").read_text(encoding="utf-8")
-    urls, sris = {m[1] for m in URL_RE.findall(text)}, [m[1] for m in SRI_RE.findall(text)]
-    if urls != {version}:
-        bad.append(f"the README links to {sorted(urls)}")
-    if not sris or set(sris) != {digest(root / "public/texcret.js")}:
-        bad.append("the README's integrity is not texcret.js's")
-    return bad
+    urls, sris = {m[1] for m in URL_RE.findall(text)}, {m[1] for m in SRI_RE.findall(text)}
+    if not known:
+        if not version.endswith("-dev"):
+            raise ValueError(f"{version} is not in {LIST}: run prepare, or dev X.Y.Z")
+        if urls != {"X.Y.Z"} or sris != {"sha384-..."} or (root / "public" / MANIFEST).exists():
+            raise ValueError("the README or the manifest is of a release, but there is none")
+        return
+    last, (pinned, withdrawn) = list(known.items())[-1]
+    data = (root / "public" / MANIFEST).read_bytes()
+    if sha384(data) != pinned:
+        raise ValueError(f"public/{MANIFEST} is not the one {LIST} has for {last}")
+    if urls != {last} or sris != {json.loads(data)["files"]["texcret.js"]}:
+        raise ValueError(f"the README's version or integrity is not that of {last}")
+    signature = root / "public" / SIGNATURE
+    if not signature.exists() or f"trusted comment: texcret {last}" not in signature.read_text(encoding="utf-8").splitlines():
+        raise ValueError(f"public/{MANIFEST} is not signed (with the comment 'texcret {last}')")
+    if shutil.which("minisign"):
+        verify(root, root / "public")
+    if version.endswith("-dev"):
+        if order(version.removesuffix("-dev")) <= order(last):
+            raise ValueError(f"{version} is not later than {last}")
+        return
+    if withdrawn:
+        raise ValueError(f"{last} is withdrawn: run dev X.Y.Z")
+    if not version == project_version(root) == last:
+        raise ValueError(f"texcret.js has {version}, pyproject.toml {project_version(root)}, {LIST} {last}")
+    check_release(root / "public", last, pinned)
+
+
+def site(root: Path, out: Path) -> None:
+    check(root)
+    public = root / "public"
+    for p in public.rglob("*"):
+        if p.is_symlink():
+            raise ValueError(f"{p.relative_to(public)} is a symlink")
+    if any(re.match(r"v[0-9]", p.name, re.I) for p in public.iterdir()):
+        raise ValueError("public/v* would take the place of a release")
+    with tempfile.TemporaryDirectory() as tmp:
+        ready = {}
+        for version, (pinned, withdrawn) in releases(root).items():
+            if withdrawn:
+                print(f"{version} is withdrawn")
+                continue
+            work = Path(tmp, version)
+            with tarfile.open(fileobj=io.BytesIO(git(root, "archive", f"refs/tags/{version}", "public"))) as tar:
+                tar.extractall(work, filter="data")
+            check_release(work / "public", version, pinned)
+            verify(root, work / "public")
+            if js_version(work) != version:
+                raise ValueError(f"{version}: texcret.js has {js_version(work)}")
+            ready[version] = work / "public"
+        # the root may be ahead of the last release: only vX.Y.Z/ has a manifest
+        shutil.copytree(public, out, ignore=shutil.ignore_patterns(MANIFEST, SIGNATURE, ".*"))
+        for version, src in ready.items():
+            dst = out / f"v{version}"
+            dst.mkdir()
+            for name in (*files(src), MANIFEST, SIGNATURE):
+                (dst / name).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src / name, dst / name)
+            print(f"{version} is at v{version}/")
 
 
 def main(args) -> int:
     try:
         if args == ["prepare"]:
             version = prepare(ROOT)
-            print(f"Prepared {version}. Now sign it, then commit, and tag the merged commit {version}:\n"
+            print(f"Prepared {version}. Now sign it:\n"
                   f"  minisign -Sm public/{MANIFEST} -s ~/.minisign/texcret.key -t 'texcret {version}'")
-            return 0
-        if args[:1] == ["check"] and len(args) <= 3:
-            bad = check(Path(args[1]) if len(args) > 1 else ROOT, *args[2:])
-            print("\n".join(bad) or "ok")
-            return 1 if bad else 0
-        if len(args) == 2 and args[0] == "dev" and RELEASE_RE.fullmatch(args[1]):
-            set_js_version(ROOT, args[1] + "-dev")
-            return 0
-    except ValueError as e:
-        print(e)
+        elif args == ["check"]:
+            check(ROOT)
+            print("ok")
+        elif len(args) == 2 and args[0] == "dev":
+            dev(ROOT, args[1])
+        elif len(args) == 2 and args[0] == "site":
+            site(ROOT, Path(args[1]))
+        else:
+            print(__doc__)
+            return 2
+    except (ValueError, OSError, KeyError, tarfile.TarError) as e:
+        print(f"{type(e).__name__}: {e}", file=sys.stderr)
         return 1
-    print(__doc__)
-    return 2
+    return 0
 
 
 if __name__ == "__main__":

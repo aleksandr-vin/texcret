@@ -51,7 +51,7 @@ const epochs = (q.get('epochs') || '').split(',').filter((e) => /^\d{1,10}$/.tes
 
 async function init() {
   Texcret.log = log;
-  if (Texcret._refuse()) return;
+  if (Texcret.refused) return Texcret._refuse();
 
   if (epochs.length) Texcret.epoch = epochs[0];
   log(localhost
