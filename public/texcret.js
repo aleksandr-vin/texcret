@@ -507,7 +507,7 @@ window.Texcret = {
   wireRecipientsUi({ text, file, output }) {
     let timer, shown = 0, loading = null, failed = null; // failed: of the chosen file, until something else is in
     const read = async () => {
-      await loading;
+      for (let l = null; l !== loading;) await (l = loading); // another file may be chosen meanwhile
       if (failed) throw failed;
       return text.value.trim() ? this.parseRecipients(text.value) : [];
     };
@@ -549,7 +549,7 @@ window.Texcret = {
       } catch (e) {
         if (turn !== shown) return;
         failed = new Error(`${f.name}: ${e.message}`);
-        output.textContent = "❌ " + failed.message;
+        output.textContent = `❌ ${failed.message}\nNothing will be encrypted until you choose another file or type in the box.`;
       }
     };
     file.onchange = () => {
@@ -1331,11 +1331,11 @@ window.Texcret = {
    * Returns { buffer, name } ({ header: true } and an empty buffer for a document
    * header, which unlocks its blocks), or undefined on failure.
    */
-  async decrypt(data, docs = this._docs) { // docs: where unlocked document headers are kept
+  async decrypt(data) {
     if (refusal) return this._refuse();
     if (!this.isV3(data)) return this.decryptV2(data);
     try {
-      const res = await this._decryptV3(data, docs);
+      const res = await this._decryptV3(data);
       if (!res.header) {
         this.log("🔓 Decrypted.");
         this.dlog("file name:", res.name);
@@ -1432,9 +1432,10 @@ window.Texcret = {
     return new RegExp(String.raw`${magic}[A-Za-z0-9+/=]*(?:\s+(?!${magic})[A-Za-z0-9+/=]+)*`, "g");
   },
 
-  // Texcrets in a text such as a pasted file: [{ start, end, text (base64) }]. Between [Texcret start] and
-  // [Texcret end] lines (start and end include them), like the CLI, or on their own. Unlike base64Pattern(), a word
-  // after one is not taken for more of it: lines go on only while they are as long as the first (at most 100).
+  // Texcrets in a text such as a pasted file: [{ start, ends: [{ end, text (base64) }] }]. Between [Texcret start]
+  // and [Texcret end] lines (which are included), like the CLI, or on their own: then it isn't sure where one ends,
+  // as a word is base64 too. The most likely end comes first: lines go on only while they are as long as the first
+  // (at most 100). Then the same without the last line, then everything that could belong to it.
   _findTexcrets(text) {
     const magics = [this.b64(this.MAGIC2), this.b64(this.MAGIC3)];
     const isMagic = (t) => magics.some((m) => t.startsWith(m));
@@ -1442,36 +1443,47 @@ window.Texcret = {
     const raw = (from, to) => {
       const part = text.slice(from, to);
       const re = new RegExp(`(?:${magics.map((m) => m.replace(/[+]/g, "\\+")).join("|")})[A-Za-z0-9+/=]*`, "g");
+      const greedy = new RegExp(this.base64Pattern().source, "y");
       for (let m; (m = re.exec(part));) {
-        let end = re.lastIndex, last = m[0];
+        let end = re.lastIndex, last = m[0], before = null;
         while (m[0].length <= 100 && last.length === m[0].length && !last.endsWith("=")) {
           const next = /^(?:[ \t]*\r?\n[ \t]*|[ \t]+)([A-Za-z0-9+/=]+)/.exec(part.slice(end, end + 300));
           if (!next || next[1].length > m[0].length || isMagic(next[1])) break;
+          before = end;
           end += next[0].length;
           last = next[1];
         }
-        out.push({ start: from + m.index, end: from + end, text: part.slice(m.index, end) });
+        greedy.lastIndex = m.index;
+        greedy.exec(part);
+        const stops = [...new Set([end, before ?? end, Math.max(end, greedy.lastIndex)])];
+        out.push({ start: from + m.index, ends: stops.map((e) => ({ end: from + e, text: part.slice(m.index, e) })) });
         re.lastIndex = end;
       }
     };
     const marker = (w) => String.raw`\[\s*texcret\s+${w}\s*\]\s*:\s*#`;
     const starts = new RegExp(marker("start"), "gi"), ends = new RegExp(marker("end"), "gi");
-    let at = 0;
+    let at = 0, e = null;
     for (let m; (m = starts.exec(text));) {
-      ends.lastIndex = starts.lastIndex;
-      const e = ends.exec(text);
-      if (!e) break;
+      if (!e || e.index < starts.lastIndex) {
+        ends.lastIndex = starts.lastIndex;
+        e = ends.exec(text);
+        if (!e) break;
+      }
+      const bracket = text.indexOf("[", starts.lastIndex);
+      if (bracket < e.index) continue; // prose about markers
       const inner = text.slice(starts.lastIndex, e.index).trim();
-      if (!isMagic(inner) || !/^[A-Za-z0-9+/=\s]*$/.test(inner)) continue; // prose about markers
+      if (!isMagic(inner) || !/^[A-Za-z0-9+/=\s]*$/.test(inner)) continue;
       raw(at, m.index);
-      out.push({ start: m.index, end: ends.lastIndex, text: inner });
-      at = starts.lastIndex = ends.lastIndex;
+      const end = e.index + e[0].length;
+      out.push({ start: m.index, ends: [{ end, text: inner }] });
+      at = starts.lastIndex = end;
     }
     raw(at, text.length);
     return out;
   },
 
-  texcretsIn(text) { return this._findTexcrets(text).map((f) => f.text); },
+  // to see which keys they need; one on its own may be there with several ends
+  texcretsIn(text) { return this._findTexcrets(text).flatMap((f) => f.ends.map((e) => e.text)); },
 
   // Decrypt every texcret in a text with what is loaded, document headers first. Resolves to the text with
   // what was decrypted in place, or undefined if no block opened. What doesn't open stays as it is, and so
@@ -1483,27 +1495,53 @@ window.Texcret = {
       this.log("❌ No texcret there.");
       return;
     }
+    const V = this.V3, isHeader = (f) => f.kind === V.DOC_HEADER;
     for (const f of found) {
-      try {
-        f.bytes = new Uint8Array(this.ubuf(f.text));
-        f.obj = this.isV3(f.bytes) ? this.parseV3(f.bytes) : null;
+      let problem;
+      f.tries = [];
+      for (const { end, text: t } of f.ends) {
+        try {
+          const bytes = new Uint8Array(this.ubuf(t.replace(/\s/g, ""))); // also what base64 decoding refuses, like a no-break space
+          const obj = this.isV3(bytes) ? this.parseV3(bytes) : null;
+          f.tries.push({ end, t, bytes, obj });
+        } catch (e) {
+          problem = problem || e;
+        }
+      }
+      if (f.tries.length) {
+        f.obj = f.tries[0].obj;
         f.kind = f.obj && f.obj.kind;
-      } catch (e) {
-        f.bad = true;
-        this.log("❌ A texcret is damaged:", e.message);
+      } else {
+        this.log("❌ A texcret is damaged:", problem.message);
       }
     }
-    const V = this.V3, isHeader = (f) => f.kind === V.DOC_HEADER;
     const docs = new Map(); // of this text alone: an earlier one must not open its blocks, or be in conflict
     const done = new Map(); // a texcret that is there twice
+    const open = async ({ bytes, obj }) => {
+      if (!obj) return { res: await this.decryptV2(bytes) };
+      try {
+        return { res: await this._decryptV3(bytes, docs) };
+      } catch (e) {
+        return { error: e };
+      }
+    };
     for (const f of [...found.filter(isHeader), ...found.filter((x) => !isHeader(x))]) {
-      if (f.bad) continue;
-      const key = this.hex(f.bytes);
-      if (!done.has(key)) done.set(key, await this.decrypt(f.bytes, docs));
-      f.res = done.get(key);
+      let error;
+      for (const one of f.tries) {
+        if (!done.has(one.t)) done.set(one.t, await open(one));
+        const got = done.get(one.t);
+        if (got.res) {
+          Object.assign(f, { res: got.res, end: one.end, obj: one.obj });
+          break;
+        }
+        error = error || got.error;
+        if (got.error && got.error.message === V.NO_KEY) break; // where it ends doesn't matter
+      }
+      if (!f.res && error) this.log("❌ Decrypt error:", error.message);
       if (f.res && !f.res.header) {
         try {
           f.plain = native.strictUtf8.decode(f.res.buffer);
+          this.log("🔓 Decrypted.");
         } catch (_) {
           this.log("❌ A texcret is not text (UTF-8); left as it is.");
         }
@@ -1515,7 +1553,7 @@ window.Texcret = {
       if (!left.length) this.log("❌ There is only a document header, without its blocks.");
       return;
     }
-    const needed = (f) => found.some((x) => x.bad) || left.some((x) => x.obj && x.obj.docId && this.hex(x.obj.docId) === this.hex(f.obj.docId));
+    const needed = (f) => found.some((x) => !x.tries.length) || left.some((x) => x.obj && x.obj.docId && this.hex(x.obj.docId) === this.hex(f.obj.docId));
     let out = "", at = 0;
     for (const f of found) {
       if (isHeader(f) ? (!f.res || needed(f)) : f.plain === undefined) continue;

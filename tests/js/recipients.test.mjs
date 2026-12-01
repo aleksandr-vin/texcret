@@ -351,15 +351,15 @@ test("v2 texcrets in a pasted text", async () => {
 test("finding texcrets is not slow on hostile text", () => {
   const { Texcret } = loadTexcret();
   const start = Date.now();
-  for (const t of ["[Texcret start]: #\n".repeat(3000), "VFhDMwAA".repeat(50000), "VFhDMwAA\n".repeat(20000), `VFhDMwAA${"\nAAAAAAAA".repeat(20000)}`,
-    "[Texcret start]: #\nVFhDMwAA\n".repeat(10000) + "[Texcret end]: #", "[ ".repeat(20000), `[Texcret start]: #${" ".repeat(100000)}x`, "[" + " ".repeat(50000), `VFhDMwAA${" ".repeat(100000)}`]) Texcret.texcretsIn(t);
+  for (const t of ["[Texcret start]: #\n".repeat(40000) + "[Texcret end]: #", "[Texcret start]: #\n".repeat(3000), "VFhDMwAA".repeat(50000), "VFhDMwAA\n".repeat(20000), `VFhDMwAA${"\nAAAAAAAA".repeat(20000)}`,
+    "[Texcret start]: #\nVFhDMwAA\n".repeat(40000) + "[Texcret end]: #", "[ ".repeat(20000), `[Texcret start]: #${" ".repeat(100000)}x`, "[" + " ".repeat(50000), `VFhDMwAA${" ".repeat(100000)}`]) Texcret.texcretsIn(t);
   assert.ok(Date.now() - start < 3000, `${Date.now() - start} ms`);
 });
 
 test("where a wrapped texcret ends", () => {
   const { Texcret } = loadTexcret();
   const M = "VFhDMwAA", full = M + "A".repeat(68), line = "B".repeat(76);
-  const find = (t) => Texcret.texcretsIn(t);
+  const find = (t) => Texcret._findTexcrets(t).map((f) => f.ends[0].text); // the likely ends
   assert.deepEqual(find(`${full}\n${line}\nCC\nEND`), [`${full}\n${line}\nCC`]); // after a shorter line
   assert.deepEqual(find(`${full}\n${line.slice(1)}=\nEND`), [`${full}\n${line.slice(1)}=`]); // after padding
   assert.deepEqual(find(`${full}\n${line}D`), [full]); // a longer one
@@ -373,7 +373,7 @@ test("a header that doesn't open stays, also when nothing left is of its documen
   const { Texcret, logs } = loadTexcret();
   const ct = await Texcret.encrypt(pt, "n", { recipients: await Texcret.parseRecipients(a) });
   await Texcret._addKemKey(seeds[0].slice());
-  assert.equal(await Texcret.decryptText(`${doc.header_b64}\n\n${Texcret.b64(ct)}`), `${doc.header_b64}\n\nfor you`);
+  assert.equal(await Texcret.decryptText(`Intro.\n\n${doc.header_b64}\n\n${Texcret.b64(ct)}`), `Intro.\n\n${doc.header_b64}\n\nfor you`);
   ct[ct.length - 1] ^= 1;
   logs.length = 0;
   assert.equal(await Texcret.decrypt(ct), undefined);
@@ -383,4 +383,55 @@ test("a header that doesn't open stays, also when nothing left is of its documen
   logs.length = 0;
   assert.equal(await Texcret.decrypt(broken), undefined);
   assert.ok(!logs.some((l) => /another credential/.test(l)), logs.join("\n"));
+});
+
+test("a second file chosen while the first is read: encrypting waits for the second", async () => {
+  const [a, b] = await owners();
+  for (const first of [a, "oops"]) {
+    const { Texcret } = loadTexcret({ globals: timers });
+    const ui = box(Texcret);
+    const slow = (content) => {
+      let go;
+      const gate = new Promise((r) => { go = r; });
+      ui.file.files = [{ name: "r.txt", size: 1, arrayBuffer: async () => { await gate; return new TextEncoder().encode(content).buffer; } }];
+      ui.file.onchange();
+      return go;
+    };
+    const one = slow(first), reading = ui.read(), two = slow(b);
+    one();
+    await wait(20);
+    two();
+    assert.deepEqual((await reading).map((r) => r.id), [(await Texcret.parsePublicKey(b)).id]);
+  }
+});
+
+test("unusual wrapping still opens, and a word taken for a last line is given back", async () => {
+  const [a] = await owners();
+  const { Texcret } = loadTexcret();
+  const recipients = await Texcret.parseRecipients(a);
+  await Texcret._addKemKey(seeds[0].slice());
+  const ct = Texcret.b64(await Texcret.encrypt(pt, "n", { recipients }));
+  for (const t of [ct.replace(/.{128}/g, "$&\n"), `${ct.slice(0, 50)}\n${ct.slice(50).replace(/.{76}/g, "$&\n")}`,
+    ct.replace(/.{76}/g, "$&\n\n"), ct.replace(/(.{70})(.{61})/g, "$1\n$2\n"), ct.replace(/.{76}/g, "$&\u00a0\n")]) {
+    assert.equal((await Texcret.decryptText(t)).trim(), "for you");
+  }
+  let full = 0; // the last line is full and has no padding
+  for (let n = 3; n < 200 && !full; n++) {
+    const c = Texcret.b64(await Texcret.encrypt(new Uint8Array(n).fill(120), "n", { recipients }));
+    if (c.length % 76 || c.endsWith("=")) continue;
+    full = n;
+    assert.equal(await Texcret.decryptText(`${c.replace(/.{76}/g, "$&\n")}END`), `${"x".repeat(n)}\nEND`);
+  }
+  assert.ok(full);
+});
+
+test("keys are tried once per texcret, however its end is read and however often it is there", async () => {
+  const [a] = await owners();
+  const { Texcret } = loadTexcret();
+  const recipients = await Texcret.parseRecipients(a);
+  let ct, n = 0;
+  for (let i = 1; !ct || ct.endsWith("="); i++) ct = Texcret.b64(await Texcret.encrypt(new Uint8Array(i), "n", { recipients }));
+  Texcret.unwrapKeyV3 = async () => { n++; return null; };
+  assert.equal(await Texcret.decryptText(`${ct}\nSOME WORD\n\n.\n${ct}`), undefined); // 4 letters: base64 too
+  assert.equal(n, 1);
 });
