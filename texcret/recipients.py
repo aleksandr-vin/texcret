@@ -76,7 +76,7 @@ def _shown(label: str) -> str:
     """A label for the terminal: short and quoted, so that it can't pass for another line of output."""
     encoding = sys.stdout.encoding or "utf-8"
     # escape before cutting: an escape is up to 10 characters
-    label, more = (s.encode(encoding, "backslashreplace").decode(encoding) for s in (" ".join(label.split()), "…"))
+    label, more = (s.encode(encoding, "backslashreplace").decode(encoding) for s in (" ".join(label.replace('"', "'").split()), "…"))
     if len(label) > 40:
         label = label[: 40 - len(more)] + more
     return f'"{label}"' if label else ""

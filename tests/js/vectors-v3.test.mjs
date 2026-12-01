@@ -41,6 +41,33 @@ for (const v of SEALED) {
   }
 }
 
+for (const v of SEALED.filter((x) => x.eseed_hex)) {
+  test(`encrypt reproduces Python bytes exactly, X-Wing: ${v.id}`, async () => {
+    const crypto = replayCrypto(v.random_hex);
+    const eseeds = v.eseed_hex.map((h) => Uint8Array.from(Buffer.from(h, "hex")));
+    const getRandomValues = crypto.getRandomValues;
+    let replay = false;
+    crypto.getRandomValues = (a) => {
+      if (a.length !== 64) return getRandomValues(a);
+      if (replay) a.set(eseeds.shift()); // else the check of a parsed key
+      return a;
+    };
+    const { Texcret } = loadTexcret({ crypto, argon2: argon2Of(v) });
+    await useCredentials(Texcret, v.credentials.filter((c) => c.type !== "xwing"));
+    const recipients = await Texcret.parseRecipients(v.credentials.filter((c) => c.type === "xwing").map((c) => c.public_key).join("\n"));
+    const prf = v.credentials.find((c) => c.type === "prf");
+    if (prf) Texcret.epoch = prf.epoch;
+    Texcret.passwordStrength = async () => ({ ok: true });
+    replay = true;
+    const out = await Texcret.encrypt(b64ToU8(v.plaintext_b64), v.name, { recipients });
+    assert.ok(out, "encrypt returned nothing");
+    assert.equal(crypto.remaining() + eseeds.length, 0, "not all replayed randomness was consumed");
+    assert.equal(u8ToB64(out), v.blob_b64);
+  });
+}
+
+test("there are X-Wing vectors to reproduce", () => assert.equal(SEALED.filter((x) => x.eseed_hex).length, 2));
+
 test("unknown recipient types are skipped", () => {
   const v = SEALED.find((x) => x.id === "sealed-unknown-recipient-type");
   const { Texcret } = loadTexcret();

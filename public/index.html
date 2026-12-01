@@ -27,6 +27,7 @@
 
 <p><button id="register">Register key</button> Creates a credential with WebAuthn PRF. Register at least two authenticators, or add a strong password: losing all of them loses the content</p>
 <p><button id="authenticate">Authenticate</button> Loads the key’s PRF epoch keys (and, to decrypt old texcrets, its largeBlob secret)</p>
+<p><button id="load-kem">Load X-Wing key</button> Loads the key that opens what was encrypted for your public key (see <a href="enroll.html">enroll.html</a>). Authenticate does it too if such a texcret is below or on the page</p>
 
 <hr />
 
@@ -57,8 +58,21 @@
 
 <hr />
 
-<p><button id="encrypt">Encrypt plaintext</button> (with loaded secrets)</p>
-<p><button id="decrypt">Decrypt ciphertext</button> (trying all loaded secrets until success)</p>
+<div class="pass">
+  <p>
+    <label for="recipients">Also encrypt for these public keys (the lines of a recipients.txt):</label>
+  </p>
+  <p>
+    <textarea id="recipients" rows="3" cols="59" autocomplete="off" spellcheck="false"></textarea>
+  </p>
+  <p>
+    <label for="recipients-file">or from a file:</label> <input id="recipients-file" type="file" accept=".txt,text/plain">
+  </p>
+  <div id="recipients-state"></div>
+</div>
+
+<p><button id="encrypt">Encrypt plaintext</button> (for the loaded secrets and these public keys)</p>
+<p><button id="decrypt">Decrypt ciphertext</button> (trying all loaded secrets; a whole encrypted Markdown file works too; it opens in the Plaintext box)</p>
 
 <p>
 <div class="inputs">
@@ -66,13 +80,13 @@
     <label for="pt">Plaintext:</label>
   </p>
   <p>
-    <textarea name="pt" id="pt" value="" rows="3" cols="59">hello from the sea 🐬</textarea>
+    <textarea name="pt" id="pt" autocomplete="off" rows="3" cols="59">hello from the sea 🐬</textarea>
   </p>
   <p>
-    <label for="ct">Ciphertext (base64):</label>
+    <label for="ct">Ciphertext (base64, or text with texcrets in it):</label>
   </p>
   <p>
-    <textarea name="ct" id="ct" value="" rows="6" cols="59"></textarea>
+    <textarea name="ct" id="ct" autocomplete="off" rows="6" cols="59"></textarea>
   </p>
 </div>
 </p>

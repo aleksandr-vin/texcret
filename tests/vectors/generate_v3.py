@@ -58,7 +58,7 @@ def b64(b: bytes) -> str:
     return base64.b64encode(b).decode()
 
 
-def derand_encapsulate(label: str):
+def derand_encapsulate(label: str, eseeds: list):
     """xwing.encapsulate with fixed randomness (EncapsulateDerand of the draft); kyber-py is a test-only
     dependency, because `cryptography` has no deterministic encapsulation."""
     from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
@@ -68,6 +68,7 @@ def derand_encapsulate(label: str):
 
     def encapsulate(pk: bytes):
         eseed = fixed(f"{label}/eseed/{next(count)}", 64)
+        eseeds.append(eseed.hex())
         ss_m, ct_m = ML_KEM_768._encaps_internal(pk[:1184], eseed[:32])
         ek = X25519PrivateKey.from_private_bytes(eseed[32:])
         ct_x, pk_x = ek.public_key().public_bytes_raw(), pk[1184:]
@@ -79,12 +80,15 @@ def derand_encapsulate(label: str):
 
 def with_xwing(vid: str, make, *args):
     """Run make(vid, ...) for "X" credentials (public keys): not reproducible from random_hex alone."""
-    real, xwing.encapsulate = xwing.encapsulate, derand_encapsulate(vid)
+    eseeds: list = []
+    real, xwing.encapsulate = xwing.encapsulate, derand_encapsulate(vid, eseeds)
     try:
         v = make(vid, *args)
     finally:
         xwing.encapsulate = real
-    return {**v, "encoder": "X-Wing encapsulation is random"}
+    # before these, checking each public key encapsulated too
+    used = eseeds[-sum(c["type"] == "xwing" for c in v["credentials"]):]
+    return {**v, "encoder": "X-Wing encapsulation is random", "eseed_hex": used}
 
 
 def prf_json(k: v3.PrfKey) -> dict:
