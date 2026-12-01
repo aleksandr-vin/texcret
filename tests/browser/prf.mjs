@@ -16,10 +16,11 @@ const PUBLIC = fileURLToPath(new URL("../../public/", import.meta.url));
 const CHROME = process.env.CHROME || ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   "/usr/bin/google-chrome", "/usr/bin/chromium"].find(existsSync);
 if (!CHROME) throw new Error("no Chrome found; set CHROME");
-const TYPES = { ".js": "text/javascript", ".html": "text/html; charset=utf-8" };
+const TYPES = { ".js": "text/javascript", ".html": "text/html; charset=utf-8", ".css": "text/css" };
 
 const server = createServer((req, res) => {
-  const path = normalize(new URL(req.url, "http://x").pathname);
+  const path = normalize(new URL(req.url, "http://x").pathname).replace(/^\/texcret\/v1\.2\.3\//, "/");
+  res.setHeader("access-control-allow-origin", "*"); // like GitHub Pages
   try {
     const data = readFileSync(join(PUBLIC, path));
     res.setHeader("content-type", TYPES[extname(path)] || "text/plain");
@@ -47,9 +48,12 @@ try {
   const ws = new WebSocket(target.webSocketDebuggerUrl);
   await new Promise((r) => ws.addEventListener("open", r));
   let id = 0;
-  const pending = new Map();
+  const pending = new Map(), violations = [], errors = [];
   ws.addEventListener("message", (m) => {
     const d = JSON.parse(m.data);
+    if (d.method === "Runtime.consoleAPICalled" && d.params.args[0]?.value === "CSP!") violations.push(d.params.args[1].value);
+    if (d.method === "Log.entryAdded" && d.params.entry.level === "error") errors.push(d.params.entry.text);
+    if (d.method === "Runtime.exceptionThrown") errors.push(d.params.exceptionDetails.exception?.description);
     pending.get(d.id)?.(d);
     pending.delete(d.id);
   });
@@ -79,6 +83,16 @@ try {
   } })).authenticatorId;
 
   await send("Page.enable");
+  await send("Runtime.enable");
+  await send("Log.enable");
+  // texcret.js takes get() when it loads, so count (and replace) it before that
+  await send("Page.addScriptToEvaluateOnNewDocument", { source: `
+    document.addEventListener("securitypolicyviolation", (e) => console.log("CSP!", e.effectiveDirective + " " + e.blockedURI));
+    if (navigator.credentials) {
+      const get = navigator.credentials.get.bind(navigator.credentials);
+      window.__touches = 0;
+      navigator.credentials.get = (o) => { window.__touches++; return (window.__get || get)(o); };
+    }` });
   await send("WebAuthn.enable");
   const first = await addAuthenticator(true);
 
@@ -99,11 +113,9 @@ try {
   await open("/demo.html");
   const dec = await run(`
     const nodes = ${JSON.stringify([enc.one, enc.seven])}.map((t) => document.body.appendChild(document.createElement("p")).appendChild(document.createTextNode(t)));
-    const before = Texcret._loaded(), get = navigator.credentials.get.bind(navigator.credentials);
-    let touches = 0;
-    navigator.credentials.get = (o) => { touches++; return get(o); };
+    const before = Texcret._loaded();
     await Texcret.decretex(nodes);
-    return { touches, before, texts: nodes.map((n) => n.nodeValue), left: Texcret._prfKeys.length, logs: __logs };`);
+    return { touches: window.__touches, before, texts: nodes.map((n) => n.nodeValue), left: Texcret._prfKeys.length, logs: __logs };`);
   assert.deepEqual(dec, { touches: 2, before: 0, texts: ["from chrome", "epoch 7"], left: 0, logs: dec.logs }, dec.logs.join("\n"));
   console.log("ok  after a reload a touch per epoch opens both, and the keys are gone afterwards");
 
@@ -167,7 +179,7 @@ try {
   const [pk] = again.split(" ");
   assert.equal(again.split("# ")[1], createHash("sha256").update(Buffer.from(pk.slice(10), "base64url").subarray(0, 1216)).digest("hex").slice(0, 16));
   const cancelled = await run(`
-    navigator.credentials.get = async () => { throw new Error("cancelled"); };
+    window.__get = async () => { throw new Error("cancelled"); };
     await document.querySelector("#authenticate").onclick();
     return [document.querySelector("#key").value, document.querySelector("#copy").disabled];`);
   assert.deepEqual(cancelled, ["", true], "no stale key after a cancelled sign-in");
@@ -204,6 +216,93 @@ try {
   assert.equal(none.loaded, 0);
   assert.match(none.log, /doesn't support WebAuthn PRF/);
   console.log("ok  an authenticator without PRF is refused");
+
+  // #8: the policies hold, and nothing the pages do above or here runs into them
+  await open("/prf-check.html").catch(() => {});
+  assert.equal(await run(`return !!document.querySelector("#b1").onclick && getComputedStyle(document.querySelector("pre")).fontSize`), "13px");
+  for (const page of ["index", "demo", "bridge", "enroll"]) {
+    await open(`/${page}.html`);
+    const r = await run(`
+      await Texcret.preload();
+      await Promise.all(Object.keys(Texcret.VENDOR).map((n) => Texcret._vendor(n)));
+      Texcret.V3.ARGON2 = { memoryKib: 1024, iterations: 1, parallelism: 1 };
+      Texcret._passwords = [await Texcret.genPassphrase()];
+      const ct = await Texcret.encrypt(Texcret.enc.encode("x"), "n", { passwordsOnly: true });
+      const el = document.querySelector("#log");
+      return { pt: Texcret.dec.decode((await Texcret.decrypt(ct)).buffer), ws: getComputedStyle(el).whiteSpace, refused: Texcret.refused };`);
+    assert.deepEqual(r, { pt: "x", ws: "pre-wrap", refused: null }, page);
+  }
+  await sleep(200);
+  assert.deepEqual(violations, []);
+  assert.deepEqual(errors.filter((e) => !/favicon|404/.test(e)), []);
+  console.log("ok  every page works under its policy: vendored code, Argon2id, styles, no violations or errors");
+
+  const blocked = async (path, code) => {
+    await open(path);
+    violations.length = 0;
+    await run(code);
+    await sleep(200);
+    return violations.map((v) => v.split(" ")[0]);
+  };
+  const at = (path) => (code) => blocked(path, code);
+  const demo = at("/demo.html"), bridge = at("/bridge.html");
+  assert.deepEqual(await demo(`const s = document.createElement("script"); s.append("window.__x = 1"); try { document.body.append(s); } catch {} if (window.__x) throw new Error("ran")`).then((v) => v.length > 0), true);
+  assert.deepEqual(await demo(`try { document.body.innerHTML = "<b>x</b>"; } catch { return; } throw new Error("no Trusted Types")`), ["require-trusted-types-for"]);
+  assert.deepEqual(await demo(`try { trustedTypes.createPolicy("other", {}); } catch { return; } throw new Error("allowed")`), ["trusted-types"]);
+  assert.deepEqual(await demo(`await fetch("https://localhost:8443/").catch(() => {});`), ["connect-src"]);
+  assert.deepEqual(await demo(`document.body.append(Object.assign(new Image(), { src: "https://evil.example/x" }));`), ["img-src"]);
+  assert.deepEqual(await bridge(`await fetch("https://evil.example/").catch(() => {});`), ["connect-src"]);
+  assert.deepEqual(await bridge(`await fetch("https://localhost:9443/").catch(() => {}); await fetch("https://127.0.0.1:8443/").catch(() => {});`), []);
+  console.log("ok  the policies block inline scripts, HTML strings, other policies, and connections except the bridge's to this computer");
+
+  // The README's snippet on another origin
+  const readme = readFileSync(join(PUBLIC, "../README.md"), "utf8");
+  const snippet = /```html\n([\s\S]*?Content-Security-Policy[\s\S]*?)```/.exec(readme)[1];
+  const sri = "sha384-" + createHash("sha384").update(readFileSync(join(PUBLIC, "texcret.js"))).digest("base64");
+  let embedSri = sri, origin;
+  const embed = createServer((req, res) => {
+    res.setHeader("content-type", "text/html; charset=utf-8");
+    if (req.url === "/frame") return res.end(`<!doctype html><iframe src="/"></iframe>`);
+    if (req.url !== "/") { res.statusCode = 404; return res.end(); }
+    const head = snippet.replace(/https:\/\/aleksandr\.vin\/texcret\/v[^/]*\//g, `${base}/texcret/v1.2.3/`)
+      .replace(/sha384-[^"]*/, embedSri).replace("https://your.site", origin);
+    res.end(`<!doctype html><html><head><meta charset="utf-8">${head}</head><body><p id="t">${enc.one}</p></body></html>`);
+  });
+  await new Promise((r) => embed.listen(0, "127.0.0.1", r));
+  const embedBase = origin = `http://localhost:${embed.address().port}`;
+  const visit = async (path = "/") => {
+    violations.length = errors.length = 0;
+    await send("Page.navigate", { url: embedBase + path });
+    for (let i = 0; i < 100 && !(await run(`return document.readyState === "complete"`).catch(() => false)); i++) await sleep(50);
+    await sleep(1500); // magic() waits a second
+  };
+  try {
+    await visit();
+    const r = await run(`
+      await Promise.all(["argon2", "xwing"].map((n) => Texcret._vendor(n)));
+      let found = 0;
+      Texcret.decretex = async (nodes) => { found = nodes.length; };
+      const el = document.querySelector("#t"), click = (t) => el.dispatchEvent(new MouseEvent(t, { bubbles: true }));
+      const refused = Texcret.refused;
+      click("dblclick"); click("click"); click("dblclick");
+      await new Promise((r) => setTimeout(r, 50));
+      return { refused, found };`);
+    assert.deepEqual(r, { refused: null, found: 1 });
+    assert.deepEqual(violations, []);
+    origin = "https://elsewhere.example";
+    await visit();
+    assert.match(await run(`return Texcret.refused`), /not where it belongs/);
+    origin = embedBase;
+    await visit("/frame");
+    assert.match(await run(`return frames[0].Texcret.refused`), /inside a frame/);
+    embedSri = sri.replace(/.{4}$/, "AAAA");
+    await visit();
+    assert.equal(await run(`return typeof window.Texcret`), "undefined");
+    assert.ok(errors.some((e) => /integrity/.test(e)), errors.join("\n"));
+  } finally {
+    embed.close();
+  }
+  console.log("ok  the README's snippet works across origins, and not on another origin, in a frame, or with a wrong hash");
   ws.close();
 } finally {
   chrome.kill();

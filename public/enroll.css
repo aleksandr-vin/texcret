@@ -1,0 +1,4 @@
+body { font: 16px system-ui, sans-serif; margin: 16px; max-width: 46em; }
+button { font: inherit; padding: 6px 12px; margin: 4px 0; }
+textarea { width: 100%; box-sizing: border-box; font-family: ui-monospace, monospace; font-size: 13px; }
+#log { white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: 13px; }

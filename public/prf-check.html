@@ -1,8 +1,11 @@
 <!doctype html>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PRF check</title>
+<link rel="stylesheet" href="prf-check.css">
+<script defer src="prf-check.js"></script>
 <!-- Compare with `uv run python tools/prf_check.py https://<host>`; see the README. -->
-<style>body{font:16px system-ui;margin:16px;max-width:60em}button{font-size:16px;margin:4px 0;padding:8px;display:block}pre{white-space:pre-wrap;font-size:13px}</style>
 <h3>PRF check</h3>
 <p>Register a PRF credential first. Press 1 to 4 in order, with the same security key each time. It only uses test salts and prints short
 fingerprints, never keys. Then copy the text below and compare it with the CLI's (see the README).</p>
@@ -10,32 +13,3 @@ fingerprints, never keys. Then copy the text below and compare it with the CLI's
 <button id="b3">3. salt A only</button><button id="b4">4. salts A, B + largeBlob</button>
 <button id="copy">Copy</button>
 <pre id="out"></pre>
-<script>
-const $ = (s) => document.querySelector(s);
-const log = (t) => { $("#out").textContent += t + "\n"; };
-const sha = async (u8) => new Uint8Array(await crypto.subtle.digest("SHA-256", u8));
-const enc = (s) => new TextEncoder().encode(s);
-const hex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, "0")).join("");
-const cat = (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a); o.set(b, a.length); return o; };
-const fp = async (buf) => buf ? `${hex((await sha(cat(enc("fp"), new Uint8Array(buf)))).slice(0, 4))}(${buf.byteLength}B)` : "none";
-async function run(label, names, largeBlob) {
-  try {
-    const salts = {};
-    for (const [i, n] of names.entries()) salts[["first", "second"][i]] = await sha(enc("texcret/diag/" + n));
-    const extensions = { prf: { eval: salts } };
-    if (largeBlob) extensions.largeBlob = { read: true };
-    const a = await navigator.credentials.get({ publicKey: {
-      challenge: crypto.getRandomValues(new Uint8Array(32)), userVerification: "required", timeout: 60000, extensions } });
-    const r = a.getClientExtensionResults().prf?.results;
-    const flags = new Uint8Array(a.response.authenticatorData)[32];
-    log(`${label}: cred=${hex((await sha(new Uint8Array(a.rawId))).slice(0, 8))} flags=0x${flags.toString(16)} attach=${a.authenticatorAttachment} `
-      + names.map((n) => n).join(",") + ` -> ${await fp(r?.first)} ${await fp(r?.second)}`);
-  } catch (e) { log(`${label}: ${e.name}: ${e.message}`); }
-}
-$("#b1").onclick = () => run("1", ["A", "B"]);
-$("#b2").onclick = () => run("2", ["B", "A"]);
-$("#b3").onclick = () => run("3", ["A"]);
-$("#b4").onclick = () => run("4", ["A", "B"], true);
-$("#copy").onclick = () => navigator.clipboard.writeText($("#out").textContent);
-log(navigator.userAgent); log("rp " + location.hostname);
-</script>

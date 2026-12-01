@@ -6,8 +6,67 @@
  */
 "use strict";
 
+(() => { // not indented, to keep the history readable
+
+if (window.Texcret && typeof window.Texcret.decrypt === "function") { // a second copy would take the first one's place
+  console.log(`Texcret ${window.Texcret.VERSION} is already loaded; this copy and its data- attributes are ignored.`);
+  return;
+}
+
+// What we use of the platform, taken before any later script can replace it: load this script first,
+// and not deferred. It helps only with a Content-Security-Policy (see the README): a script that
+// runs before this one, or shares the page with it, can still reach everything.
+const native = (() => {
+  const bound = (o, names) => Object.freeze(Object.fromEntries(
+    names.filter((n) => o && typeof o[n] === "function").map((n) => [n, o[n].bind(o)])));
+  const creds = typeof navigator !== "undefined" ? navigator.credentials : undefined;
+  const encoder = new TextEncoder(), decoder = new TextDecoder();
+  const strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  return Object.freeze({
+    subtle: bound(crypto.subtle, ["digest", "importKey", "exportKey", "generateKey", "deriveKey", "encrypt", "decrypt", "verify"]),
+    getRandomValues: crypto.getRandomValues.bind(crypto),
+    credentials: bound(creds, ["get", "create"]),
+    enc: bound(encoder, ["encode"]), dec: bound(decoder, ["decode"]), strictUtf8: bound(strict, ["decode"]),
+    btoa: btoa.bind(globalThis), atob: atob.bind(globalThis),
+  });
+})();
+
+// null in a module or bundle; something else if the page's HTML has an element of that name
+const current = typeof document !== "undefined" && document.currentScript || null;
+const clobbered = current !== null && typeof HTMLScriptElement === "function" && !(current instanceof HTMLScriptElement);
+const script = clobbered ? null : current;
+const attr = (name, selector) => {
+  if (script) return script.dataset && script.dataset[name];
+  const tag = typeof document !== "undefined" && document.querySelector && document.querySelector(`script[${selector}]`);
+  return tag ? tag.dataset[name] : undefined;
+};
+
+// Why nothing may run on this page, or null.
+const refusal = (() => {
+  if (window.isSecureContext === false) return "the page is not served securely (HTTPS)";
+  if (window.top !== window.self) return "the page is inside a frame";
+  if (clobbered) return "the page has an element named currentScript";
+  const origins = attr("texcretOrigin", "data-texcret-origin"); // <script data-texcret-origin="https://a.example https://b.example">
+  if (origins !== undefined && !origins.split(/\s+/).includes(location.origin)) {
+    return `the page is on ${location.origin}, not where it belongs`;
+  }
+  return null;
+})();
+
+// For pages that enforce Trusted Types: for the vendored files. It doesn't check the URLs (they depend
+// on vendorBase); script-src limits them.
+const trusted = (() => {
+  try {
+    return window.trustedTypes ? window.trustedTypes.createPolicy("texcret", { createScriptURL: (u) => u }) : null;
+  } catch (_) {
+    return null; // the page's policy doesn't allow it; matters only if it also enforces Trusted Types
+  }
+})();
+
+let magicDone = false; // magic() can be called again, for texcrets added later
+
 window.Texcret = {
-  VERSION: "0.5.0",
+  VERSION: "0.8.0-dev", // set by tools/release.py
   MAGIC2: new Uint8Array([0x59, 0x4b, 0x4c, 0x42, 0x32, 0x00]), // "YKLB2\0", legacy (read-only)
   MAGIC3: new Uint8Array([0x54, 0x58, 0x43, 0x33, 0x00, 0x00]), // "TXC3\0\0", see FORMAT.md
 
@@ -16,10 +75,10 @@ window.Texcret = {
   debug: false,
   log(...a) { console.log(a.join(" ")); },
   dlog(...a) { if (this.debug) this.log(...a); },
-  enc: new TextEncoder(),
-  dec: new TextDecoder(),
-  b64(ab) { return btoa(String.fromCharCode(...new Uint8Array(ab))); },
-  ubuf(b64s) { return Uint8Array.from(atob(b64s), c => c.charCodeAt(0)).buffer; },
+  enc: native.enc,
+  dec: native.dec,
+  b64(ab) { return native.btoa(String.fromCharCode(...new Uint8Array(ab))); },
+  ubuf(b64s) { return Uint8Array.from(native.atob(b64s), c => c.charCodeAt(0)).buffer; },
   be16(n) { return new Uint8Array([(n >>> 8) & 0xff, n & 0xff]); },
   readBE16(u8, off) { return (u8[off] << 8) | u8[off + 1]; },
   be32(n) { return new Uint8Array([(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff]); },
@@ -30,7 +89,7 @@ window.Texcret = {
     return out;
   },
   hex(u8) { return Array.from(u8, (b) => b.toString(16).padStart(2, "0")).join(""); },
-  randBytes(n) { const a = new Uint8Array(n); crypto.getRandomValues(a); return a; },
+  randBytes(n) { return native.getRandomValues(new Uint8Array(n)); },
 
   _secretsB64: [], // legacy largeBlob secrets, loaded on authenticate; decrypt only
   _prfKeys: [], // epoch keys, loaded on authenticate: { credHash, epoch, key (HKDF CryptoKey), raw? }
@@ -84,7 +143,7 @@ window.Texcret = {
   },
   // Where vendor/ lives; set it when texcret.js is a module or bundled (no document.currentScript).
   // A URL, relative to the page, ending in "/" (or of a file next to vendor/).
-  vendorBase: (() => { try { return document.currentScript.src; } catch (_) { return ""; } })(),
+  vendorBase: (script && script.src) || "",
   _vendorLoads: {}, // name -> promise of its exports
   VENDOR_RETRY_MS: 5000, // a failed load is remembered this long (not refetched per recipient)
 
@@ -107,7 +166,7 @@ window.Texcret = {
     const src = new URL(v.path, new URL(this.vendorBase, document.baseURI)).href;
     return new Promise((resolve, reject) => {
       const s = document.createElement("script");
-      s.src = src;
+      s.src = trusted ? trusted.createScriptURL(src) : src;
       s.integrity = v.integrity;
       s.crossOrigin = "anonymous";
       s.onload = () => {
@@ -164,12 +223,13 @@ window.Texcret = {
   },
 
   async genPassphrase(words = this.PASSPHRASE_WORDS, separator = "-") {
+    if (refusal) throw new Error(refusal);
     const wl = await this._vendor("wordlist");
     if (wl.length !== 7776 || new Set(wl).size !== 7776) throw new Error("Corrupt wordlist");
     const limit = Math.floor(2 ** 32 / wl.length) * wl.length; // reject the tail: no modulo bias
     const out = [];
     while (out.length < words) {
-      const [x] = crypto.getRandomValues(new Uint32Array(1));
+      const [x] = native.getRandomValues(new Uint32Array(1));
       if (x < limit) out.push(wl[x % wl.length]);
     }
     return out.join(separator);
@@ -224,6 +284,11 @@ window.Texcret = {
   setUser(name, displayName) {
     this.user = { id: this.randBytes(16), name, displayName };
   },
+
+  // Why texcret won't run on this page (insecure, framed, or on another origin), or null.
+  get refused() { return refusal; },
+
+  _refuse() { if (refusal) this.log(`❌ Texcret won't run here: ${refusal}.`); },
 
   _loaded() {
     return this._secretsB64.length + this._prfKeys.length + this._passwords.length + (this._kemKeys.length ? 1 : 0);
@@ -290,20 +355,20 @@ window.Texcret = {
 
   async epochSalt(epoch) {
     this._checkEpoch(epoch);
-    return new Uint8Array(await crypto.subtle.digest("SHA-256", this.enc.encode(`texcret/epoch/${epoch}`)));
+    return new Uint8Array(await native.subtle.digest("SHA-256", this.enc.encode(`texcret/epoch/${epoch}`)));
   },
 
   // For security keys, Safari 26.4 and Orion on macOS apply the WebAuthn PRF prefix and hash twice. Asking
   // a correct browser for this salt gives the key they got, so what they encrypted opens everywhere.
   async twiceHashed(salt) {
-    return new Uint8Array(await crypto.subtle.digest("SHA-256", this.concat(this.enc.encode("WebAuthn PRF\0"), salt)));
+    return new Uint8Array(await native.subtle.digest("SHA-256", this.concat(this.enc.encode("WebAuthn PRF\0"), salt)));
   },
 
   async _addPrfKey(credHash, epoch, raw, keepRaw = false, alt = null) {
     this._checkEpoch(epoch);
     const id = this.hex(credHash);
-    const key = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey"]);
-    const altKey = alt && await crypto.subtle.importKey("raw", alt, "HKDF", false, ["deriveKey"]);
+    const key = await native.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey"]);
+    const altKey = alt && await native.subtle.importKey("raw", alt, "HKDF", false, ["deriveKey"]);
     if (epoch === this.epoch) this._dropped.delete(id);
     const others = (k) => this.hex(k.credHash) !== id || k.epoch !== epoch;
     const entry = (k, r) => ({ credHash, epoch, key: k, ...(keepRaw ? { raw: r.slice() } : {}) });
@@ -343,7 +408,7 @@ window.Texcret = {
   },
 
   async keyId(publicKey) {
-    return new Uint8Array(await crypto.subtle.digest("SHA-256", publicKey)).slice(0, 8);
+    return new Uint8Array(await native.subtle.digest("SHA-256", publicKey)).slice(0, 8);
   },
 
   // Takes the seed over (zeroed when forgotten).
@@ -358,19 +423,20 @@ window.Texcret = {
 
   // texcret1pq + base64url(key | first 4 bytes of its SHA-256), for a recipients file.
   async publicKeyText(publicKey) {
-    const check = new Uint8Array(await crypto.subtle.digest("SHA-256", publicKey)).slice(0, 4);
+    const check = new Uint8Array(await native.subtle.digest("SHA-256", publicKey)).slice(0, 4);
     const b64 = this.b64(this.concat(publicKey, check));
     return "texcret1pq" + b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   },
 
   // Create a credential with PRF and load its key for the current epoch.
   async registerPrfCredential(onLoaded, { keepRaw = false, epochs = [], exact = false, kem = false } = {}) {
+    if (refusal) return this._refuse();
     if (!this.rp || !this.user) {
       this.log("❌ Registration impossible, set RP and user first.");
       return;
     }
     try {
-      const cred = await this._dialog(() => navigator.credentials.create({
+      const cred = await this._dialog(() => native.credentials.create({
         publicKey: {
           challenge: this.randBytes(32),
           rp: this.rp,
@@ -395,7 +461,7 @@ window.Texcret = {
           + "delete it from the authenticator and try another one.");
         return;
       }
-      const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", cred.rawId)).slice(0, 8);
+      const hash = new Uint8Array(await native.subtle.digest("SHA-256", cred.rawId)).slice(0, 8);
       this._prfIds.set(this.hex(hash), cred.rawId);
       this.log("✅ Registered a PRF credential. Register a second authenticator too, or add a strong password: "
         + "losing all of them loses the content.");
@@ -416,6 +482,7 @@ window.Texcret = {
    * epochs the page doesn't use with it are not asked for. `exact`: only `epochs`. `kem`: also the
    * X-Wing secret key (one more touch). Resolves to the X-Wing public key then. */
   async authenticate(onLoaded, { epochs = [], exact = false, keepRaw = false, legacy = true, kem = false, allowCredentials } = {}) {
+    if (refusal) return this._refuse();
     const users = epochs instanceof Map ? epochs : new Map([...epochs].map((e) => [e, null]));
     // "kem" stands for the X-Wing seed
     let todo = [...new Set([...(exact && (users.size || kem) ? [] : [this.epoch]), ...users.keys()])];
@@ -426,7 +493,7 @@ window.Texcret = {
       while (todo.length) {
         const [epoch] = todo.splice(0, 1);
         const salt = epoch === "kem"
-          ? new Uint8Array(await crypto.subtle.digest("SHA-256", this.enc.encode("texcret/kem/v1")))
+          ? new Uint8Array(await native.subtle.digest("SHA-256", this.enc.encode("texcret/kem/v1")))
           : await this.epochSalt(epoch);
         const salts = { first: salt, second: await this.twiceHashed(salt) };
         const publicKey = {
@@ -437,7 +504,7 @@ window.Texcret = {
         };
         if (allowCredentials) publicKey.allowCredentials = allowCredentials;
         if (legacy && !credHash) publicKey.extensions.largeBlob = { read: true };
-        const assertion = await this._dialog(() => navigator.credentials.get({ publicKey }));
+        const assertion = await this._dialog(() => native.credentials.get({ publicKey }));
         const ext = assertion.getClientExtensionResults() || {};
         if (ext.largeBlob && ext.largeBlob.blob) blob = ext.largeBlob.blob;
         const results = ext.prf && ext.prf.results;
@@ -447,7 +514,7 @@ window.Texcret = {
           for (const k of [results.first, results.second]) if (k) new Uint8Array(k).fill(0);
           throw new Error(problem);
         }
-        credHash = new Uint8Array(await crypto.subtle.digest("SHA-256", assertion.rawId)).slice(0, 8);
+        credHash = new Uint8Array(await native.subtle.digest("SHA-256", assertion.rawId)).slice(0, 8);
         const id = this.hex(credHash);
         this._prfIds.set(id, assertion.rawId);
         got.push([credHash, epoch, results.first, results.second]);
@@ -531,6 +598,11 @@ window.Texcret = {
 
   // ---- Store password
   async loadPassword(password, onOk, onError) {
+    if (refusal) {
+      this._refuse();
+      onError && onError(`❌ Password not loaded: ${refusal}.`);
+      return;
+    }
     if (password.length < 8) {
       this.log("❌ Password not loaded.");
       onError && onError("❌ Password needs to be at least 8 characters.");
@@ -549,11 +621,11 @@ window.Texcret = {
       algorithm: AES-GCM with 12-byte IV
   */
   async deriveKeyFromPass(passphrase, salt, iterations = 200_000) {
-    const passKey = await crypto.subtle.importKey(
+    const passKey = await native.subtle.importKey(
       "raw", this.enc.encode(passphrase), { name: "PBKDF2" }, false, ["deriveKey"]
     );
     // Use a large number of iterations for PBKDF2 for reasonable brute-force cost.
-    return await crypto.subtle.deriveKey(
+    return await native.subtle.deriveKey(
       {
         name: "PBKDF2",
         salt: salt,
@@ -574,13 +646,13 @@ window.Texcret = {
       password: this.enc.encode(passphrase), salt, parallelism: a.parallelism, iterations: a.iterations,
       memorySize: a.memoryKib, hashLength: 32, outputType: "binary",
     });
-    const key = await crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+    const key = await native.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
     raw.fill(0);
     return key;
   },
 
   async derivePrfWrapKey(hkdfKey, salt) {
-    return crypto.subtle.deriveKey(
+    return native.subtle.deriveKey(
       { name: "HKDF", hash: "SHA-256", salt, info: this.enc.encode(this.V3.INFO_PRF_WRAP) },
       hkdfKey, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]
     );
@@ -594,8 +666,8 @@ window.Texcret = {
 
   /* ===== Key derivation (HKDF-SHA256) from largeBlob secret ===== */
   async deriveAesKey(secretRaw, salt) {
-    const ikm = await crypto.subtle.importKey("raw", secretRaw, "HKDF", false, ["deriveKey"]);
-    return crypto.subtle.deriveKey(
+    const ikm = await native.subtle.importKey("raw", secretRaw, "HKDF", false, ["deriveKey"]);
+    return native.subtle.deriveKey(
       { name: "HKDF", hash: "SHA-256", salt, info: this.enc.encode("YK-largeBlob-text") },
       ikm,
       { name: "AES-GCM", length: 256 },
@@ -791,7 +863,7 @@ window.Texcret = {
 
     if (kind === V.SEALED) {
       const dataIv = take(12);
-      const name = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(take(u16()));
+      const name = native.strictUtf8.decode(take(u16()));
       const recips = recipients();
       if (u8.length - off < 16) throw new Error("Truncated texcret");
       return { kind, dataIv, name, recipients: recips, header: u8.slice(0, off), ciphertext: u8.slice(off) };
@@ -852,10 +924,10 @@ window.Texcret = {
     } catch (_) {
       return null;
     }
-    const ikm = await crypto.subtle.importKey("raw", ss, "HKDF", false, ["deriveKey"]);
+    const ikm = await native.subtle.importKey("raw", ss, "HKDF", false, ["deriveKey"]);
     ss.fill(0);
-    const salt = await crypto.subtle.digest("SHA-256", r.kemCt);
-    return crypto.subtle.deriveKey(
+    const salt = await native.subtle.digest("SHA-256", r.kemCt);
+    return native.subtle.deriveKey(
       { name: "HKDF", hash: "SHA-256", salt, info: this.concat(this.enc.encode(this.V3.INFO_XWING_WRAP), r.keyId) },
       ikm, { name: "AES-GCM", length: 256 }, false, ["decrypt"]
     );
@@ -888,7 +960,7 @@ window.Texcret = {
       const salt = this.randBytes(16);
       const wrapIv = this.randBytes(12);
       const wrapKey = await this._wrapKey(type, cred, salt);
-      const wrapped = new Uint8Array(await crypto.subtle.encrypt(
+      const wrapped = new Uint8Array(await native.subtle.encrypt(
         { name: "AES-GCM", iv: wrapIv, additionalData: this.wrapAadV3(pfx, context, i, type) }, wrapKey, keyRaw
       ));
       const body = type === V.R_SECRET
@@ -927,7 +999,7 @@ window.Texcret = {
         }
         if (!wrapKey) continue;
         try {
-          const raw = new Uint8Array(await crypto.subtle.decrypt(
+          const raw = new Uint8Array(await native.subtle.decrypt(
             { name: "AES-GCM", iv: r.wrapIv, additionalData: this.wrapAadV3(pfx, context, i, type) },
             wrapKey, r.wrappedKey
           ));
@@ -954,7 +1026,7 @@ window.Texcret = {
 
   async _gcmOpen(key, iv, ct, aad, what) {
     try {
-      return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, key, ct));
+      return new Uint8Array(await native.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, key, ct));
     } catch (_) {
       throw new Error(`The ${what} was modified (authentication failed).`);
     }
@@ -967,7 +1039,7 @@ window.Texcret = {
     if (obj.kind === V.SEALED) {
       const raw = await this.unwrapKeyV3(obj.recipients, this.v3Prefix(V.SEALED), obj.dataIv);
       if (!raw) throw new Error(V.NO_KEY);
-      const key = await crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["decrypt"]);
+      const key = await native.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["decrypt"]);
       raw.fill(0);
       const pt = await this._gcmOpen(key, obj.dataIv, obj.ciphertext, obj.header, "texcret");
       return { buffer: pt, name: obj.name };
@@ -986,13 +1058,13 @@ window.Texcret = {
       }
       const raw = await this.unwrapKeyV3(obj.recipients, this.v3Prefix(V.DOC_HEADER), obj.docId);
       if (!raw) throw new Error(V.NO_KEY);
-      const docKey = await crypto.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey"]);
+      const docKey = await native.subtle.importKey("raw", raw, "HKDF", false, ["deriveKey"]);
       raw.fill(0);
-      const macKey = await crypto.subtle.deriveKey(
+      const macKey = await native.subtle.deriveKey(
         { name: "HKDF", hash: "SHA-256", salt: obj.docId, info: this.enc.encode(V.INFO_HEADER_MAC) },
         docKey, { name: "HMAC", hash: "SHA-256", length: 256 }, false, ["verify"]
       );
-      if (!(await crypto.subtle.verify("HMAC", macKey, obj.tag, obj.signed))) {
+      if (!(await native.subtle.verify("HMAC", macKey, obj.tag, obj.signed))) {
         throw new Error("The document header was modified (bad tag).");
       }
       this._docs.set(id, {
@@ -1009,7 +1081,7 @@ window.Texcret = {
     if (!doc.blockIds.has(this.hex(obj.blockId))) {
       throw new Error("The block is not listed in its document header (stale or copied block).");
     }
-    const key = await crypto.subtle.deriveKey(
+    const key = await native.subtle.deriveKey(
       { name: "HKDF", hash: "SHA-256", salt: obj.docId,
         info: this.concat(this.enc.encode(V.INFO_BLOCK_KEY), obj.blockId) },
       doc.key, { name: "AES-GCM", length: 256 }, false, ["decrypt"]
@@ -1021,6 +1093,7 @@ window.Texcret = {
   /* ====== Encrypt flow: always writes a v3 sealed blob ====== */
   // passwordsOnly: leave PRF keys out (the bridge page, whose CLI opens it with a password)
   async encrypt(pt, name, opts = {}) {
+    if (refusal) return this._refuse();
     if (this._loaded() === 0 && this._dropped.size === 0) {
       this.log("❌ No secrets loaded. Will not encrypt anything.");
       return;
@@ -1043,12 +1116,12 @@ window.Texcret = {
         }
       }
       // fresh AES-GCM-256 data key, wrapped for every secret and password
-      const dataKey = await crypto.subtle.generateKey(
+      const dataKey = await native.subtle.generateKey(
         { name: "AES-GCM", length: 256 },
         /* extractable */ true,
         ["encrypt", "decrypt"]
       );
-      const dataKeyRaw = new Uint8Array(await crypto.subtle.exportKey("raw", dataKey)); // 32 bytes
+      const dataKeyRaw = new Uint8Array(await native.subtle.exportKey("raw", dataKey)); // 32 bytes
       const dataIv = this.randBytes(12);
       const pfx = this.v3Prefix(this.V3.SEALED);
       const nameUtf8 = this.enc.encode(name);
@@ -1060,7 +1133,7 @@ window.Texcret = {
 
       // the whole header is the AAD: no byte of it can change unnoticed
       const ct = new Uint8Array(
-        await crypto.subtle.encrypt({ name: "AES-GCM", iv: dataIv, additionalData: header }, dataKey, pt)
+        await native.subtle.encrypt({ name: "AES-GCM", iv: dataIv, additionalData: header }, dataKey, pt)
       );
       const out = this.concat(header, ct);
 
@@ -1079,6 +1152,7 @@ window.Texcret = {
    * header, which unlocks its blocks), or undefined on failure.
    */
   async decrypt(data) {
+    if (refusal) return this._refuse();
     if (!this.isV3(data)) return this.decryptV2(data);
     try {
       const res = await this._decryptV3(data);
@@ -1094,6 +1168,7 @@ window.Texcret = {
 
   /* ====== Legacy v2 decrypt (tries all secrets & recipients) ====== */
   async decryptV2(data) {
+    if (refusal) return this._refuse();
     try {
       const { dataIv, name, recipients, bodyOffset } = this.parseHeaderV2(data);
       const ct = data.slice(bodyOffset);
@@ -1111,9 +1186,9 @@ window.Texcret = {
           try {
             const wrapKey = await this.deriveAesKey(secretRaw, r.salt);
             const dataKeyRaw = new Uint8Array(
-              await crypto.subtle.decrypt({ name: "AES-GCM", iv: r.wrapIv }, wrapKey, r.wrappedKey)
+              await native.subtle.decrypt({ name: "AES-GCM", iv: r.wrapIv }, wrapKey, r.wrappedKey)
             );
-            dataKey = await crypto.subtle.importKey(
+            dataKey = await native.subtle.importKey(
               "raw",
               dataKeyRaw,
               { name: "AES-GCM" },
@@ -1135,9 +1210,9 @@ window.Texcret = {
             try {
               const wrapKey = await this.deriveKeyFromPass(password, r.salt);
               const dataKeyRaw = new Uint8Array(
-                await crypto.subtle.decrypt({ name: "AES-GCM", iv: r.wrapIv }, wrapKey, r.wrappedKey)
+                await native.subtle.decrypt({ name: "AES-GCM", iv: r.wrapIv }, wrapKey, r.wrappedKey)
               );
-              dataKey = await crypto.subtle.importKey(
+              dataKey = await native.subtle.importKey(
                 "raw",
                 dataKeyRaw,
                 { name: "AES-GCM" },
@@ -1158,7 +1233,7 @@ window.Texcret = {
       }
 
       const ptBuf = new Uint8Array(
-        await crypto.subtle.decrypt({ name: "AES-GCM", iv: dataIv }, dataKey, ct)
+        await native.subtle.decrypt({ name: "AES-GCM", iv: dataIv }, dataKey, ct)
       );
 
       this.log("🔓 Decrypted.");
@@ -1179,6 +1254,7 @@ window.Texcret = {
 
   /* ====== Decrypt text content of all .texcreted elements ====== */
   async decretex(nodes) {
+    if (refusal) return this._refuse();
     const base64Pattern = this.base64Pattern();
     const texts = nodes.flatMap((n) => [...(n.nodeValue || "").matchAll(base64Pattern)].map((m) => m[0]));
     const epochs = this.epochsIn(texts), kem = this.needsKem(texts);
@@ -1205,14 +1281,12 @@ window.Texcret = {
     const self = this;
     const done = new Map(); // texcret text -> replacement
 
-    const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-
     async function decryptText(text) {
       if (done.has(text)) return done.get(text);
       let res, out = text;
       try {
         res = await self.decrypt(new Uint8Array(self.ubuf(text)));
-        if (res) out = res.header ? "" : strictUtf8.decode(res.buffer);
+        if (res) out = res.header ? "" : native.strictUtf8.decode(res.buffer);
       } catch (_) {
         res = null; // not base64, or plaintext that isn't UTF-8: leave it as it is
         out = text;
@@ -1342,6 +1416,7 @@ window.Texcret = {
 
   /* ====== Magic: find all nodes that contain WUtMQjIA.... texcrets and add click-callback to decretex them ====== */
   async magic() {
+    if (refusal) return this._refuse();
     let self = this;
     let isAltPressed = false;
 
@@ -1361,9 +1436,15 @@ window.Texcret = {
         if (self) {
           el.addEventListener('click', async () => {
             self && el.addEventListener('dblclick', async () => {
-              if (self) {
+              if (self && !magicDone) {
                 self = null;
-                await window.Texcret.decretex(matches.map((v) => v.node));
+                magicDone = true;
+                try {
+                  await window.Texcret.decretex(matches.map((v) => v.node));
+                } catch (e) {
+                  magicDone = false;
+                  throw e;
+                }
                 window.Texcret.enableReloadOnVisChange();
                 console.log("🪄");
                 delete window.Texcret.magic;
@@ -1390,4 +1471,13 @@ window.Texcret = {
 })();
 
 // The page may go offline before anything is decrypted (README): have the KDF and the KEM ready.
-if (window.Texcret.vendorBase) window.Texcret.preload(["argon2", "xwing"]);
+if (window.Texcret.vendorBase && !refusal) window.Texcret.preload(["argon2", "xwing"]);
+
+// <script data-texcret-auto>: no inline onload needed, so the page's policy can forbid inline scripts.
+if (attr("texcretAuto", "data-texcret-auto") !== undefined) {
+  const T = window.Texcret;
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => T.magic());
+  else T.magic();
+}
+
+})();

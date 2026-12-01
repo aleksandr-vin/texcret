@@ -22,11 +22,22 @@ then it will be possible to read the resulting *texcret* with any of the secret.
 
 To decrypt *texcrets* you need to load at least one of the secrets.
 
-You can place your *texcrets* anywhere on your HTML page. Add then to the end of your page this line:
+You can place your *texcrets* anywhere on your HTML page. Add this to its `<head>`, before any other script,
+with your site in `data-texcret-origin`:
 
 ```html
-<script defer src="https://aleksandr.vin/texcret/texcret.js" onload="Texcret.magic();"></script>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://aleksandr.vin/texcret/vX.Y.Z/ 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types texcret">
+<script src="https://aleksandr.vin/texcret/vX.Y.Z/texcret.js"
+        integrity="sha384-..." crossorigin="anonymous"
+        data-texcret-auto data-texcret-origin="https://your.site"></script>
 ```
+
+`vX.Y.Z` and the hash are those of a release, filled in here when one is made. (While they are `X.Y.Z` and
+`sha384-...`, no release has versioned files yet.) A version's files never change, and the browser refuses
+the script if its hash is different. Better still, copy the release's files to your own site and use
+`script-src 'self' 'wasm-unsafe-eval'`. Don't link to `https://aleksandr.vin/texcret/texcret.js`: it changes
+with every deploy, so whoever controls that site could change what runs on your page. See
+[Protecting the page](#protecting-the-page).
 
 And when page loads, perform this click pattern on any *texcret*: *dblclick - click - dblclick*. And magic will happen ! 🪄
 
@@ -398,6 +409,48 @@ So keep old ciphertext from spreading:
   It stopped relying on `robots.txt` [in 2017](https://blog.archive.org/2017/04/17/robots-txt-meant-for-search-engines-dont-work-well-for-web-archives/).
   Others (archive.today, Common Crawl, scrapers) have their own rules or none.
 
+## Protecting the page
+
+Whatever script runs on the page when you decrypt can read the result, and can use a security key you touch for it.
+So the page must run nothing else:
+
+- **Content-Security-Policy** (CSP): the policy above lets only texcret's scripts run, and blocks the usual ways to
+  send data elsewhere. It can't stop a script that runs anyway from opening another page with the text in its URL. Add only what your page needs. `'wasm-unsafe-eval'` is for Argon2id; it doesn't allow JavaScript's `eval`. The
+  `<meta>` must come before any script. If you can set HTTP headers, send the policy as one too, with
+  `frame-ancestors 'none'`, which a `<meta>` can't express.
+- **Trusted Types** (the last two directives) keep strings from becoming scripts, in browsers that have them; others
+  ignore them.
+- **Checks in `texcret.js`**: it refuses to load keys, encrypt or decrypt if the page isn't secure (HTTPS), is inside
+  a frame, or, with `data-texcret-origin` (a list separated by spaces), is on another origin. Archives that rewrite
+  scripts can get around that.
+- **Early references**: it takes the browser's crypto and WebAuthn functions when it loads, so that a later script
+  can't replace them. That needs it to be the first script and not deferred.
+
+The last two are only a second line: without a CSP, a script on the page can undo them, or remove `texcret.js`
+altogether. They also don't help if the page itself is replaced. The pages on https://aleksandr.vin/texcret/ itself
+(demo, bridge, enrollment) are not signed, and change with every deploy: host your own copy if that matters. Out of scope are browser extensions that can access the
+page, and a compromised browser or operating system: use a clean browser profile, without extensions, for texcrets
+that matter.
+
+### Verifying a release
+
+Each version has a `manifest.json` with the SHA-384 of every file, signed with an SSH key.
+The private key is in the Secure Enclave of the maintainer's computer ([Secretive](https://secretive.dev)), not in CI, and
+can't be copied. The public key is in `allowed_signers` in this repository.
+Whoever controls the repository can change it and deploy, so get it once, compare it with another source if you can,
+and keep your copy: that is what later releases have to match.
+
+    V=X.Y.Z; B=https://aleksandr.vin/texcret/v$V
+    curl -fO $B/manifest.json -fO $B/manifest.json.sig
+    ssh-keygen -Y verify -f allowed_signers -I texcret-release -n texcret-release -s manifest.json.sig < manifest.json
+    grep -E '"version"|"texcret.js"' manifest.json
+    curl -f $B/texcret.js | openssl dgst -sha384 -binary | base64
+
+`allowed_signers` is your copy. The version must be the one you asked for (an old release has a valid signature too), the two hashes must be the same,
+and equal to the `integrity` on your page. That covers the libraries too: `texcret.js` has their hashes. It
+shows nothing about what the server sends to others, so let `integrity` check it on every load. The signature (ECDSA P-256) isn't
+post-quantum: it proves something only while nobody can break that. ML-DSA should replace it once OpenSSH has it.
+
 ## Development
 
 Run both test suites (Python and JS check the same vectors in `tests/vectors/`, which keeps them byte-compatible):
@@ -428,8 +481,43 @@ file from the npm tarball (`npm pack <name>@<version>`) the same way, then updat
 X-Wing (`public/vendor/noble-post-quantum-0.7.1/`) is bundled from pinned npm versions by
 `tools/vendor_xwing.sh`, and checked against the draft's test vectors like the Python one.
 
-Pages that embed `texcret.js` from another origin need it served with CORS (GitHub Pages does), and a
-Content-Security-Policy, if any, must allow `'wasm-unsafe-eval'` for Argon2id. Pages opened from
-`file://` can't load Argon2id; serve them over HTTP(S).
+Pages that embed `texcret.js` from another origin need it served with CORS (GitHub Pages does). Pages opened
+from `file://` can't load their scripts under the Content-Security-Policy; serve them over HTTP(S).
+
+The pages have no inline scripts or styles, and a Content-Security-Policy each; `tests/python/test_release.py` and
+the browser tests check that. The README's hash, `public/manifest.json` and the versions belong to the last release.
 
 CI runs both suites on Gitea (`.gitea/workflows/ci.yml`).
+
+### Releasing
+
+Once, create a key in Secretive, only for this and with "require authentication", and save its public key as
+`~/.ssh/texcret-release.pub`. Then commit what this writes:
+
+    echo "texcret-release namespaces=\"texcret-release\" $(cut -d' ' -f1,2 ~/.ssh/texcret-release.pub)" >> allowed_signers
+
+`ssh-keygen` finds Secretive only through `SSH_AUTH_SOCK` (it ignores `IdentityAgent` in `~/.ssh/config`), so put this
+before the signing command in step 2, if it isn't set:
+
+    SSH_AUTH_SOCK=~/Library/Containers/com.maxgoedjen.Secretive.SecretAgent/Data/socket.ssh
+
+For each release:
+
+1. Set the version in `pyproject.toml`, run `uv lock`, then `uv run python tools/release.py prepare`. It puts the
+   version into `texcret.js`, the version and hash into this README, and writes `public/manifest.json` and a line
+   in `releases.txt`.
+2. Sign it with the command `prepare` prints, run `uv run python tools/release.py check`, and commit everything,
+   `manifest.json.sig` included.
+3. Tag the merged commit `X.Y.Z` and release the CLI. Never move a released tag: pages that embed it would break.
+4. Deploy soon (the README already links to the new version): `gh workflow run static.yml`. It publishes `texcret.js` and `vendor/` of every release in `releases.txt` at
+   `/vX.Y.Z/`, and the current pages at the root. It stops if a tag, signature, hash or version is missing or wrong.
+   These checks are against mistakes; whoever can change this repository can change them.
+5. `uv run python tools/release.py dev <next version>`. Until then, CI refuses any change to the released files.
+
+To take a bad release down (pages that embed it stop working), or to give up one that was prepared but never tagged, run
+`uv run python tools/release.py withdraw X.Y.Z`, then `dev <next version>` if it was the last one, commit and deploy. The
+root of the site has the current `texcret.js`, so fix that too.
+
+The key can't be backed up. For a new one (another Mac), add its line to `allowed_signers` and keep the old line, so that
+older releases still verify; if the old key was misused, remove its line and withdraw its releases. Don't put
+`valid-before` on an old line: old releases would stop verifying.
