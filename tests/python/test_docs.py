@@ -2,6 +2,7 @@
 
 import base64
 import importlib
+import json
 import math
 import re
 
@@ -10,9 +11,9 @@ import typer
 from typer.testing import CliRunner
 
 from conftest import ROOT
-from texcret import passwords, prf, utils, v3
+from texcret import blocks, passwords, prf, utils, v3
 from texcret.cli import app
-from texcret.constants import MAGIC2, MAGIC3
+from texcret.constants import MAGIC2, MAGIC3, TEXCRETED_BLOCK_RE
 
 DOCS = ["README.md", "SECURITY.md", "FORMAT.md"]
 read = lambda name: (ROOT / name).read_text(encoding="utf-8")
@@ -97,43 +98,84 @@ def test_commands_and_options_exist(doc):
     code = re.findall(r"`([^`\n]+)`", text) + re.findall(r"^ {4}(\S.*)$", text, flags=re.M)
     every = {o for c in COMMANDS.values() for p in c.params for o in p.opts + p.secondary_opts}
     every |= {"--version"}
+    seen = 0
     for line in code:
         line = line.split("#")[0]
         m = re.match(r"(?:uv run )?texcret ([a-z-]+)\b(.*)", line)
         if m and m[1] in COMMANDS:
+            seen += 1
             known = {o for p in COMMANDS[m[1]].params for o in p.opts + p.secondary_opts}
             assert set(re.findall(r"(?<!\S)--[a-z-]+", m[2])) <= known, line
         elif m and not re.match(r"(uv run )?texcret (CLI|blocks?|text)", line):
             assert m[1] in COMMANDS, line
         elif line.startswith("--"):
             assert set(re.findall(r"(?<!\S)--[a-z-]+", line)) <= every, line
+    assert seen >= {"README.md": 18, "SECURITY.md": 8, "FORMAT.md": 3}[doc], seen
 
 
-def test_the_recovery_commands_work(tmp_path, monkeypatch):
-    """SECURITY.md's, with nothing stored and only the passphrase."""
+def passphrase_commands():
     text = read("SECURITY.md")
     part = text[text.index("### A passphrase recipient") : text.index("## Decisions")]
     commands = [c.split()[1:] for c in re.findall(r"^ {4}(texcret .*)$", part, flags=re.M)]
-    assert [c[0] for c in commands] == ["encrypt", "texcret", "decrypt", "detexcret"]
-    monkeypatch.setattr(utils, "STATE_FILE", tmp_path / "none.json")
-    monkeypatch.setattr(utils, "call_pinentry_getpin", lambda *a, **k: "roman-crayon-glacial-stopped-unselfish-severity")
+    assert [c[0] for c in commands] == ["encrypt", "texcret"] * 2 + ["decrypt", "detexcret"]
+    assert all("--no-allow-external-password-cache" in c for c in commands)
+    return commands[:2], commands[2:]
+
+
+PHRASE, STORED = "roman-crayon-glacial-stopped-unselfish-severity", "upscale-nimble-grief-tartly-onion-sash"
+MD = "Intro\n\n{% texcret %}a block{% endtexcret %}\n"
+
+
+@pytest.fixture
+def work(tmp_path, monkeypatch):
+    monkeypatch.setattr(utils, "list_state_secrets", lambda o: "")
     monkeypatch.chdir(tmp_path)
     (tmp_path / "file.txt").write_text("a file")
-    md = "Intro\n\n{% texcret %}a block{% endtexcret %}\n"
-    (tmp_path / "docs.md").write_text(md)
-    for i, c in enumerate(commands):
+    (tmp_path / "docs.md").write_text(MD)
+    return tmp_path
+
+
+def test_the_recovery_commands_work(work, monkeypatch):
+    """SECURITY.md's, with nothing stored and only the passphrase."""
+    monkeypatch.setattr(utils, "call_pinentry_getpin", lambda *a, **k: PHRASE)
+    for i, c in enumerate(passphrase_commands()[1]):
         r = CliRunner().invoke(app, c)
         assert r.exit_code == 0, (c, r.output)
         if i == 1:
-            (tmp_path / "file.txt").unlink()
-            assert "a block" not in (tmp_path / "docs.md").read_text()
-    assert (tmp_path / "file.txt").read_text() == "a file" and (tmp_path / "docs.md").read_text() == md
+            (work / "file.txt").unlink()
+            assert "a block" not in (work / "docs.md").read_text()
+    assert (work / "file.txt").read_text() == "a file" and (work / "docs.md").read_text() == MD
+
+
+@pytest.mark.parametrize("typo", [False, True])
+def test_the_commands_for_stored_secrets_keep_them(work, monkeypatch, typo):
+    storage = {"secretsB64": [], "passwords": [], "prf": [
+        {"credHashB64": base64.b64encode(b"c" * 8).decode(), "epoch": 1, "keyB64": base64.b64encode(b"k" * 32).decode()}]}
+    blob = v3.seal(json.dumps(storage).encode(), "secretsB64", [], [STORED])
+    monkeypatch.setattr(utils, "list_state_secrets", lambda o: base64.b64encode(blob).decode())
+    answers = []
+    monkeypatch.setattr(utils, "call_pinentry_getpin", lambda *a, **k: answers.pop(0))
+    for c in passphrase_commands()[0]:
+        answers[:] = [STORED + "x" * typo, PHRASE]
+        r = CliRunner().invoke(app, c)
+        assert (r.exit_code != 0) == typo, (c, r.output)
+    if typo:
+        assert not (work / "file.txt.enc").exists() and (work / "docs.md").read_text() == MD
+        return
+    sealed = v3.parse((work / "file.txt.enc").read_bytes())
+    header = blocks.scan((work / "docs.md").read_text())[0].obj
+    for obj in (sealed, header):
+        assert [x.epoch for x in obj.recipients] == [1, None, None]  # the stored key, and both passwords
+
+
+def test_the_marker_rule_is_the_code_s():
+    assert f"`{TEXCRETED_BLOCK_RE.pattern}`" in read("FORMAT.md")
 
 
 def test_list_secrets_hides_them(monkeypatch):
     mod = importlib.import_module("texcret.commands.list_secrets")
-    monkeypatch.setattr(mod, "prep_secrets", lambda *a, **k: ([b"\x01" * 32], ["zq9 horse jw"]))
+    monkeypatch.setattr(mod, "prep_secrets", lambda *a, **k: ([b"\x01" * 32], ["zq9 [red]horse jw"]))
     hidden = CliRunner().invoke(app, ["list-secrets"]).output
     assert "zq9" not in hidden and "jw" not in hidden and "AQEB" not in hidden
     shown = CliRunner().invoke(app, ["list-secrets", "--show-secrets"]).output
-    assert "zq9 horse jw" in shown and "AQEB" in shown
+    assert "zq9 [red]horse jw" in shown and "AQEB" in shown

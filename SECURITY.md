@@ -43,7 +43,7 @@ Not protected, and visible to anyone who has the ciphertext:
 | X-Wing secret key | derived from the credential each time; raw in memory | the same; never stored or sent by the bridge |
 | largeBlob secrets (legacy) | raw in a page's memory, **not** dropped when it is hidden; sent by the bridge | Forget everything, the end of a Decretex, or closing the page |
 | Passwords | your head, a password manager, paper; in a page, memory, as for largeBlob secrets | their strength |
-| Secrets loaded into the CLI: epoch keys, largeBlob secrets and **the passwords loaded on the bridge** | `~/.config/texcrets/secrets.json` (mode 0600), until you replace or delete it | encrypted with those passwords (Argon2id): the weakest one opens all of it, without the security key |
+| Secrets loaded into the CLI: epoch keys, largeBlob secrets and **the passwords loaded on the bridge** | `~/.config/texcrets/secrets.json` (mode 0600), until you replace or delete it | encrypted with those passwords (Argon2id): the weakest one opens all of it, without the security key (they had to pass the strength check) |
 | CLI passwords | pinentry's cache, if it has one (`--no-allow-external-password-cache`) | the operating system's keychain |
 | Plaintext | the page while it is shown; files after `detexcret` or `decrypt` | nothing: it is yours to look after |
 
@@ -111,8 +111,8 @@ page](README.md#protecting-the-page).
 ### Whoever owns the domain next
 
 Browsers give a credential's keys to whoever serves its host name. A new owner of the domain, with a page you
-open and a touch, gets every epoch key and the X-Wing seed, for all the ciphertext they have kept. Keep the
-domain, or rotate to other credentials first; copies made before stay at risk.
+open and a few touches, gets every epoch key and the X-Wing seed, for all the ciphertext they have kept. Keep
+the domain, or rotate to other credentials first; copies made before stay at risk.
 
 ### A compromised device or browser
 
@@ -161,10 +161,11 @@ There is no recovery service and no master key. If every recipient is lost, so i
   stored on a computer. It is the only one that works without the host name and without special hardware, and
   the only one that can be guessed, so don't invent it yourself. Write it as it is printed (ASCII): passwords
   are compared byte by byte, and an `é` can be typed in two ways. The commands are below.
-- **The origin is part of the key.** PRF credentials work only for the host name (RP ID) they were made for.
-  A security key also works over USB with the CLI and `--origin`. Otherwise, to use them without the real
-  site, serve a copy of the pages from your own computer under that host name (a line in the hosts file, and a
-  certificate your browser trusts, as in [Running locally](README.md#running-locally)).
+- **The origin is part of the key.** PRF credentials work only for the host name (RP ID) they were made for. A
+  security key also works over USB with the CLI and `--origin`. Otherwise, to use them without the real site,
+  serve a copy of the pages from your own computer under that host name (a line in the hosts file, and a
+  certificate for it from `mkcert <host name>`, see [Running locally](README.md#running-locally)). Remove the
+  line and mkcert's CA (`mkcert -uninstall`) afterwards: that CA can sign for any site.
 - A platform passkey can disappear with the account or the device. Don't rely on one kind only.
 - Test it: open something with each recipient, and again after each rotation. `texcret rotate --dry-run` lists
   the recipients, as the file claims them: only opening proves it.
@@ -173,22 +174,32 @@ There is no recovery service and no master key. If every recipient is lost, so i
 
 ### A passphrase recipient, and recovering with it
 
-`--arg-passwords` makes the given password itself a recipient (without it, it only opens the stored secrets), and
-`--no-force-secrets` goes on without stored secrets. To encrypt with the passphrase, besides what else you load:
+`--arg-passwords` makes the given passwords themselves recipients (without it, they only open the stored secrets).
+`--no-allow-external-password-cache` keeps the passphrase out of the keychain, and a cached password out of its place.
 
-    texcret encrypt --arg-passwords --no-force-secrets --password - file.txt
-    texcret texcret --arg-passwords --no-force-secrets --password - --in-file docs.md
+With secrets stored for the origin, give the password that opens them first and then the passphrase. Both become
+recipients, besides the stored secrets:
 
-Blocks added to a document keep its recipients: `texcret rotate` such a file, with the same options, instead.
-**Load everything else that has to stay a recipient as well**: these commands alone encrypt for the passphrase
-only.
+    texcret encrypt --arg-passwords --no-allow-external-password-cache --password - --password - file.txt
+    texcret texcret --arg-passwords --no-allow-external-password-cache --password - --password - --in-file docs.md
+
+**Don't add `--no-force-secrets` there**: a mistyped password would then leave the stored secrets out, and become a
+recipient itself. It is for when nothing is stored, and then these encrypt for the passphrase only:
+
+    texcret encrypt --arg-passwords --no-force-secrets --no-allow-external-password-cache --password - file.txt
+    texcret texcret --arg-passwords --no-force-secrets --no-allow-external-password-cache --password - --in-file docs.md
+
+Blocks added to a document keep its recipients; to change them, `texcret rotate` the file. The passphrase is asked for
+only once, so check it: `texcret rotate --dry-run` lists the recipients, and recover once before you rely on it.
 
 To recover on a new computer, with nothing but the passphrase:
 
-    texcret decrypt --arg-passwords --no-force-secrets --password - file.txt.enc
-    texcret detexcret --arg-passwords --no-force-secrets --password - --in-file docs.md
+    texcret decrypt --arg-passwords --no-force-secrets --no-allow-external-password-cache --password - file.txt.enc
+    texcret detexcret --arg-passwords --no-force-secrets --no-allow-external-password-cache --password - --in-file docs.md
 
-In a browser: `index.html`, type it twice, **Load secret from password**, paste the text, decrypt.
+In a browser, any copy of `index.html` over HTTPS or localhost does: type the passphrase twice, **Load secret from
+password**, paste the text (for an encrypted file, what `base64 < file.txt.enc` prints), decrypt. Binary files need
+the CLI.
 
 ## Decisions
 

@@ -216,11 +216,11 @@ VFhDMwAAAwIA...
 [Texcret end]: #
 ```
 
-The plaintext is UTF-8. `Texcret start` and `end` match in any case, with optional white space inside the
-brackets and around the colon, but not before it begins: `\[\s*Texcret\s*start\s*\]:\s*#`. A block ends at the
-first end marker. Writers put a newline before the start marker and after the end one, which belong to the
-block. The CLI reads only marked blocks. The browser also finds unmarked ones, by the base64 of their magic
-(`VFhDMwAA`, v2 `WUtMQjIA`), in a page's text and in pasted text.
+The plaintext is UTF-8. A block is `\n?\[\s*Texcret\s*start\s*\]:\s*#(.*?)\[\s*Texcret\s*end\s*\]:\s*#\n?` in
+any case, with `.` matching newlines too. A block ends at the first end marker. Writers put a newline before
+the start marker and after the end one, which belong to the block. The CLI reads only marked blocks. In pasted
+text the browser uses the same markers, and also finds unmarked ones, by the base64 of their magic
+(`VFhDMwAA`, v2 `WUtMQjIA`); in a page's text it looks only for that.
 
 `texcret texcret` puts the header immediately before the first block of the document.
 `texcret detexcret` drops the header once none of its blocks is left encrypted, so the next
