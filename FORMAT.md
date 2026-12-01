@@ -1,5 +1,7 @@
 # Texcret binary format
 
+What the format protects against and what not: [SECURITY.md](SECURITY.md).
+
 All integers are big-endian. All encryption is AES-256-GCM (12-byte IV, 16-byte tag).
 HKDF and HMAC use SHA-256. Every blob is base64-encoded when embedded in text.
 
@@ -25,8 +27,9 @@ Which one a writer produces is chosen at encryption time:
 
 - `texcret encrypt` (files), the browser's `Texcret.encrypt()` and `texcret texcret --per-block`
   write **sealed** blobs.
-- `texcret texcret` (default, per-document) writes one **document header** per Markdown file and
-  one **document block** per `{% texcret %}` block. A file may also contain sealed blocks.
+- `texcret texcret` (default, per-document) writes one **document header** per Markdown file (with
+  `--recipients`, one per run) and one **document block** per `{% texcret %}` block. A file may also contain
+  sealed blocks.
 
 ### Recipients
 
@@ -53,10 +56,10 @@ Argon2id is RFC 9106 Argon2id, version 0x13, with no secret key and no associate
 (the CLI and the browser) use Argon2id with `m = 65536` (64 MiB), `t = 3`, `p = 1`. PBKDF2 (0x01) is
 read-only: blobs written before Argon2id still open and no new recipient is created with it. (Adding
 blocks to a document keeps its header's recipients, so a PBKDF2 recipient stays until the file is
-detexcreted and texcreted again; `texcret texcret` warns.)
+rotated; `texcret texcret` warns.)
 
-Record sizes: largeBlob body 76 bytes, PRF body 88 bytes, X-Wing body 1188 bytes, PBKDF2 password body 81 bytes, Argon2id password body 86
-bytes.
+Record sizes: largeBlob body 76 bytes, PRF body 88 bytes, X-Wing body 1188 bytes, PBKDF2 password body 81
+bytes, Argon2id password body 86 bytes.
 
 Denial-of-service limits (readers reject the object):
 
@@ -156,7 +159,7 @@ prefix (9) | docId (16) | recipients | blockCount (2) | blockId (16) * blockCoun
   the tag before using the key; a wrong tag is a hard error (the header was modified).
 - The block IDs are the document's blocks in document order (the manifest).
 
-Writer randomness order: docId (16), docKey (32), then per recipient salt (16), wrapIv (12).
+Writer randomness order: docId (16), docKey (32), then per recipient as in a sealed blob.
 
 When new blocks are added to a document that already has a header, the writer unlocks the
 header, keeps its recipients byte-for-byte, and writes a new manifest and tag. Blocks that claim
@@ -215,7 +218,7 @@ VFhDMwAAAwIA...
 `texcret texcret` starts a new document with the current recipients.
 
 In the browser, a decrypted header's text is replaced with nothing; headers are processed before
-blocks.
+blocks. In pasted text a header stays while something that didn't open may need it.
 
 ## v2 (legacy, read-only)
 
