@@ -144,7 +144,7 @@ def test_batches_still_notice_moved_blocks(tmp_path, no_secrets, capsys):
     text, found = f.read_text(), blocks.scan(f.read_text())
     moved = text.replace(found[0].match.group(0), "")  # the first batch lost its header
     out = detexcret(tmp_path, moved, [v3.KemKey(SEEDS[0])])
-    assert "two" in out and "one" not in out
+    assert tb("two") in out and tb("one") not in out
 
 
 def planted_header(*idx, junk=()):
@@ -242,7 +242,7 @@ def test_recipients_are_announced(tmp_path, no_secrets):
     f.write_bytes(b"x")
     r = runner.invoke(app, ["encrypt", str(f), "--recipients", str(rfile(tmp_path, 0, 2))])
     for i in (0, 2):
-        assert f"Recipient {v3.key_id(PKS[i]).hex()} reader {i}" in r.output
+        assert f"Recipient {v3.key_id(PKS[i]).hex()} \"reader {i}\"" in r.output
 
 
 def test_a_password_that_does_nothing_is_not_silent(tmp_path, monkeypatch):
@@ -377,3 +377,44 @@ def test_fingerprint_without_recipients_is_refused(tmp_path, no_secrets):
     for cmd in ("encrypt", "texcret"):
         r = runner.invoke(app, [cmd, str(f), "--recipients-fingerprint", "0" * 64])
         assert r.exit_code == 11 and "needs --recipients" in r.output
+
+
+def test_a_label_cannot_pass_for_the_fingerprint_line(tmp_path, no_secrets):
+    f, r = tmp_path / "a.bin", tmp_path / "r.txt"
+    f.write_bytes(b"x")
+    r.write_text(f"{recipients.to_text(PKS[0])} alice{' ' * 80}Recipients fingerprint: {'a' * 64}\n")
+    out = runner.invoke(app, ["encrypt", str(f), "--recipients", str(r)]).output
+    assert "a" * 64 not in out
+    assert [x for x in out.splitlines() if "fingerprint: " in x and not x.startswith("Recipient ")] == [
+        f"Recipients fingerprint: {recipients.fingerprint(recipients.load(r))}"
+    ]
+
+
+def test_labels_on_a_terminal_that_cannot_show_them(monkeypatch):
+    class Out:
+        encoding = "cp1252"
+
+    monkeypatch.setattr(recipients.sys, "stdout", Out())
+    assert recipients._shown("key \U0001f511") == '"key \\U0001f511"'
+
+
+def test_fingerprint_is_checked_even_with_nothing_to_encrypt(tmp_path, no_secrets):
+    f = tmp_path / "a.md"
+    f.write_text("nothing secret")
+    args = ["texcret", str(f), "--recipients", str(rfile(tmp_path, 0)), "--recipients-fingerprint"]
+    assert runner.invoke(app, [*args, "0" * 64]).exit_code == 11
+    assert runner.invoke(app, [*args, recipients.fingerprint([v3.PublicKey(PKS[0])])]).exit_code == 0
+
+
+def test_no_ml_kem_keeps_the_epoch_keys(monkeypatch):
+    from test_prf import CRED_A, SoftKey
+
+    def no_mlkem(seed):
+        raise ValueError(xwing.NO_MLKEM)
+
+    said = []
+    monkeypatch.setattr(xwing, "public_key", no_mlkem)
+    monkeypatch.setattr(prf, "_devices", lambda: [SoftKey({CRED_A: b"A" * 32})])
+    monkeypatch.setattr(prf, "getpass", lambda *a: "1234")
+    keys = prf.read_security_key("https://example.org", {1: None}, say=said.append, kem=True)
+    assert len(keys) == 2 and any("no ML-KEM" in m for m in said)

@@ -220,6 +220,13 @@ def texcret(
 ):
     """Texcretize files."""
 
+    # first, so that a changed recipients file is noticed even when nothing needs encrypting
+    try:
+        public_keys = recipients.prepare(recipients_file, recipients_fingerprint, typer.echo)
+    except ValueError as e:
+        typer.secho(str(e), fg="red")
+        raise typer.Exit(11) from None
+
     # Check if files need texcreting
     action_paths = []
     for p in track(paths, description="Searching for blocks to texcret"):
@@ -232,12 +239,6 @@ def texcret(
     if len(action_paths) == 0:
         print("Nothing to do.")
         return
-
-    try:
-        public_keys = recipients.prepare(recipients_file, recipients_fingerprint, typer.echo)
-    except ValueError as e:
-        typer.secho(str(e), fg="red")
-        raise typer.Exit(11) from None
 
     # an existing header may need other epochs than the current one to open
     epochs: prf.Epochs = {epoch: None}

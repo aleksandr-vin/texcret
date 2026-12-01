@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import sys
 import typing as t
 import unicodedata
 from pathlib import Path
@@ -63,6 +64,14 @@ def load(path: Path) -> t.List[v3.PublicKey]:
     return list(keys)
 
 
+def _shown(label: str) -> str:
+    """A label for the terminal: short and quoted, so that it can't pass for another line of output."""
+    label = " ".join(label.split())
+    label = label if len(label) <= 40 else label[:39] + "…"
+    encoding = sys.stdout.encoding or "utf-8"
+    return f'"{label}"'.encode(encoding, "backslashreplace").decode(encoding) if label else ""
+
+
 def fingerprint(keys: t.Iterable[v3.PublicKey]) -> str:
     """SHA-256 (hex) of the set of keys: order, labels, comments and repeated lines don't matter."""
     digests = sorted({hashlib.sha256(k.key).digest() for k in keys})
@@ -79,7 +88,7 @@ def prepare(
         return []
     keys = load(path)
     for k in keys:
-        echo(f"Recipient {k.id.hex()} {k.label}".rstrip())
+        echo(f"Recipient {k.id.hex()} {_shown(k.label)}".rstrip())
     actual = fingerprint(keys)
     echo(f"Recipients fingerprint: {actual}")
     if expected is not None and expected.strip().lower() != actual:
