@@ -1,12 +1,16 @@
 # Texcret — from Tex(t Se)cret
 
-PoC for the encryption/decryption happenning on web page. No server communication, no OS communication.
+Encryption and decryption of texts on a web page, and in a CLI. The page sends nothing to any server (only the
+CLI's bridge page does, to your own computer), and loads only its own files.
 
 Page loads from server with encrypted payload. Then device can go offline.
 User authenticates **ON THE PAGE** with Yubikey: no remote calls to servers are made.
 The authenticator computes a key for the page's origin (WebAuthn PRF), and the page uses it to decrypt
 the payload. Before #5 it read a secret stored on the Yubikey (largeBlob); such payloads still open.
 When user wants to hide page payload again, they refresh or close the page.
+
+What it protects, against whom, and what it doesn't: [SECURITY.md](SECURITY.md). The byte format:
+[FORMAT.md](FORMAT.md).
 
 ## Live demo
 
@@ -39,32 +43,35 @@ the script if its hash is different. Better still, copy the release's files to y
 with every deploy, so whoever controls that site could change what runs on your page. See
 [Protecting the page](#protecting-the-page).
 
-And when page loads, perform this click pattern on any *texcret*: *dblclick - click - dblclick*. And magic will happen ! 🪄
+And when page loads, perform this click pattern on any *texcret*: *dblclick - click - dblclick*. And magic
+will happen ! 🪄
 
 Want to encrypt/decrypt or _texcret/detexcret_ files from CLI? — Possible, see below.
 
 ## Secrets providers
 
-All secrets except passwords are bond to origin of the page, works in secure context (over HTTPS). So you'll need to register key from the same origin, which
-you plan to use them.
+All secrets except passwords are bond to origin of the page, works in secure context (over HTTPS). So you'll
+need to register key from the same origin, which you plan to use them.
 
 ### Security keys and passkeys
 
-Texcret uses the WebAuthn **PRF** extension: the authenticator computes a key for your origin after a
-touch and user verification (PIN or biometrics), and the page keeps it in memory, non-extractable (the
-bridge page keeps the raw key, to send it, and X-Wing keys are raw bytes), and drops it when the page is hidden. After that,
-encrypting is refused until you authenticate again or press **Forget everything**, so no credential is
+Texcret uses the WebAuthn **PRF** extension: the authenticator computes a key for your origin after a touch
+and user verification (PIN or biometrics), and the page keeps it in memory, non-extractable (the bridge page
+keeps the raw key, to send it, and X-Wing keys are raw bytes), and drops it when the page is hidden. After
+that, encrypting is refused until you authenticate again or press **Forget everything**, so no credential is
 left out unnoticed. Nothing is stored on the authenticator except the credential itself.
 
 - A security key needs CTAP2 `hmac-secret` (YubiKey 5 series) and a PIN. Passkeys in iCloud Keychain,
   Google Password Manager and Windows Hello work where the browser and OS support PRF.
 - **Register at least two authenticators, or add a strong password.** Losing all of them loses the
-  content.
+  content. See [So as not to lose access](SECURITY.md#so-as-not-to-lose-access).
+- For secrets that have to last, prefer USB, NFC or a passkey on the device to a phone through a QR code, see
+  [A future quantum computer](SECURITY.md#a-future-quantum-computer).
 - **Some browsers compute a wrong key for security keys**, see below. Passkeys aren't affected.
 - **NOTE that iOS will share passkeys to your devices via iCloud.**
 
-Keys belong to an *epoch* (`Texcret.epoch`, CLI `--epoch` or `texcret.toml`, default 1), so a later rotation can move to
-new keys. Each epoch costs a touch. `texcret texcret` refuses to add blocks to a document whose
+Keys belong to an *epoch* (`Texcret.epoch`, CLI `--epoch` or `texcret.toml`, default 1), so a later rotation
+can move to new keys. Each epoch costs a touch. `texcret texcret` refuses to add blocks to a document whose
 header is for another epoch.
 
 Epochs limit what a leaked epoch key opens. They don't protect against a compromised origin: any script
@@ -150,7 +157,8 @@ Create local cert:
 
 This will be used for the *texcret* CLI tool and for local demo web app.
 
-Also can be handy to trust that CA on your iPhone (for development and home use). Send *rootCA.pem* to your iPhone from:
+Also can be handy to trust that CA on your iPhone (for development and home use). Send *rootCA.pem* to your
+iPhone from:
 
     cd $(mkcert -CAROOT)
 
@@ -169,8 +177,9 @@ Then, on your mac again, you ca start a demo web app:
 That will open an https-served page (see [public/index.html](public/index.html)), you can open it on your iPhone
 or continue on mac.
 
-If you want to access a demo page (same as live demo [https://aleksandr.vin/texcret/demo.html](https://aleksandr.vin/texcret/demo.html)),
-you can add `demo.html` to the url that was opened when `./web.sh` was started.
+If you want to access a demo page (same as live demo
+[https://aleksandr.vin/texcret/demo.html](https://aleksandr.vin/texcret/demo.html)), you can add `demo.html`
+to the url that was opened when `./web.sh` was started.
 
 ## CLI
 
@@ -192,25 +201,25 @@ Encrypting needs nothing secret if the readers' public keys are in a file:
    a key ID there must be the key's own) and review
    changes to it like code: **whoever can add a line to it can read what is encrypted afterwards.**
 3. `texcret texcret --recipients recipients.txt --in-file docs.md` (or `encrypt --recipients`). With only
-   `--recipients`, no stored secrets, password or security key are used, so it suits pre-commit and CI.
-   It prints each recipient's label and key ID, and a fingerprint of the whole set of keys. Pass that as
+   `--recipients`, no stored secrets, password or security key are used, so it suits pre-commit and CI. It
+   prints each recipient's label and key ID, and a fingerprint of the whole set of keys. Pass that as
    `--recipients-fingerprint <hex>` and it refuses to encrypt (exit 11) if a key was added, removed or
    swapped; order, labels and comments don't matter. Keep the pinned value where someone who can change
-   `recipients.txt` can't change it too, such as CI settings: next to the file, it only catches mistakes.
-   It covers the file's keys, not passwords or security keys added on the command line. Adding `--security-key` adds that key's epoch key;
-   `--password` opens the stored secrets and adds those (`--arg-passwords` makes it a recipient itself).
-   For pre-commit there is a ready hook, `texcret-recipients`.
+   `recipients.txt` can't change it too, such as CI settings: next to the file, it only catches mistakes. It
+   covers the file's keys, not passwords or security keys added on the command line. Adding `--security-key`
+   adds that key's epoch key; `--password` opens the stored secrets and adds those (`--arg-passwords` makes it
+   a recipient itself). For pre-commit there is a ready hook, `texcret-recipients`.
 
 Readers open it on the site with their authenticator, or with `--security-key` in the CLI. The key is
 X-Wing (post-quantum ML-KEM-768 combined with X25519), derived from the credential's PRF each time; it
 isn't stored, and the bridge page doesn't send it.
 
 - The site's pages (`index.html`, `demo.html`) encrypt for public keys too: paste the lines of a
-  `recipients.txt`, or choose the file. It is read by the same rules, and shows the same fingerprint (a browser turns a lone CR that is
-  pasted into a new line, so there it is not refused as in a file, but listed as what it is). Whatever else
-  is loaded on the page (PRF keys, passwords) also becomes a recipient; with nothing loaded, only the public keys.
-  "Load X-Wing key" (one touch) or Authenticate loads the key that decrypts, and a whole encrypted Markdown file
-  can be pasted as ciphertext.
+  `recipients.txt`, or choose the file. It is read by the same rules, and shows the same fingerprint (a
+  browser turns a lone CR that is pasted into a new line, so there it is not refused as in a file, but listed
+  as what it is). Whatever else is loaded on the page (PRF keys, passwords) also becomes a recipient; with
+  nothing loaded, only the public keys. "Load X-Wing key" (one touch) or Authenticate loads the key that
+  decrypts, and a whole encrypted Markdown file can be pasted as ciphertext.
 - With `--recipients`, new blocks always get a header of their own (about 1.6 KB of base64 per recipient
   and run). Existing blocks stay as they are. An existing header is never reused on the strength of an
   X-Wing key: whoever has the public keys could have planted it, to read what is added.
@@ -233,11 +242,13 @@ The command to load the secrets is this:
 
     texcret load-secrets --origin https://aleksandr.vin --bridge-base-path /texcret
 
-Check help for options. You'll need cert and key for the local server, see *Running locally* section above in this documentation.
+Check help for options. You'll need cert and key for the local server, see *Running locally* section above in
+this documentation.
 
-Beware that bridge page will self-encrypt secrets, so to use them you'll need a password:
-an extra one you loaded on the bridge page before sending secrets back to the CLI, which you then provide to the commands that use these secrets.
-You can also force excluding that password from use in encryption/decryption with `--no-arg-passwords`.
+Beware that bridge page will self-encrypt secrets, so to use them you'll need a password: an extra one you
+loaded on the bridge page before sending secrets back to the CLI, which you then provide to the commands that
+use these secrets. You can also force excluding that password from use in encryption/decryption with
+`--no-arg-passwords`.
 
 The bridge page sends the epoch keys of the requested epochs (`--epoch`, repeatable), never anything a
 credential could be rebuilt from, plus the loaded passwords and any legacy largeBlob secrets. All of it
@@ -250,9 +261,10 @@ With a security key plugged in over USB, no bridge page and no stored secrets ar
     texcret texcret --security-key --origin https://aleksandr.vin --in-file docs.md
     texcret detexcret --security-key --origin https://aleksandr.vin --in-file docs.md
 
-It uses the PRF credentials registered on a page of that origin (RP ID = the host name) and asks for
-the key's PIN and a touch. If secrets are stored for the origin too, they must open (give their
-password, or `--no-force-secrets` to leave them out). On Windows, run it as administrator. `encrypt` and `decrypt` take the option too.
+It uses the PRF credentials registered on a page of that origin (RP ID = the host name) and asks for the key's
+PIN and a touch. If secrets are stored for the origin too, they must open (give their password, or
+`--no-force-secrets` to leave them out). On Windows, run it as administrator. `encrypt` and `decrypt` take the
+option too.
 
 To check it with a real key:
 
@@ -276,7 +288,8 @@ Encryption is done with:
 
     texcret encrypt --origin https://aleksandr.vin --password - file.tar.gz
 
-Which will create a *file.tar.gz.enc*.
+Which will create a *file.tar.gz.enc*, for the secrets stored for the origin; the password opens them. To use
+a password itself, see [A passphrase recipient](SECURITY.md#a-passphrase-recipient-and-recovering-with-it).
 
 ### Decrypt files locally
 
@@ -372,8 +385,8 @@ To remove a reader:
   for several, use public keys. Rotate lists each recipient that is gone ("No longer readable by").
 - With `--password` or `--security-key`, `texcret` and `encrypt` (and the `texcret` pre-commit hook) add what
   is loaded even with a recipients file. So a reader left in the stored secrets would come back in new blocks.
-- `--old-password` and `--exclude-credential` stop everything if they match nothing (a typo); `--dry-run` doesn't check them. Old passwords are
-  always asked for, never taken from the pinentry cache.
+- `--old-password` and `--exclude-credential` stop everything if they match nothing (a typo); `--dry-run`
+  doesn't check them. Old passwords are always asked for, never taken from the pinentry cache.
 - A file is rotated completely or not at all. It stays as it is, and the exit code is 13, if something in
   it doesn't open, was modified, or is missing from its document header (`--accept-missing` if you deleted
   blocks on purpose), or if what you loaded couldn't open the result with the same content (`--allow-lockout` skips
@@ -404,15 +417,17 @@ that instead.
 
 So keep old ciphertext from spreading:
 
-- Keep the source repository private, with its history, and publish only the built site, for example
-  from CI as a [GitHub Pages artifact](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages)
-  instead of a `gh-pages` branch, which keeps every old version. (Pages from a private repository depend on your
-  GitHub plan. Check mirrors, forks and CI artifacts and logs too.)
+- Keep the source repository private, with its history, and publish only the built site, for example from CI
+  as a [GitHub Pages
+  artifact](https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages)
+  instead of a `gh-pages` branch, which keeps every old version. (Pages from a private repository depend on
+  your GitHub plan. Check mirrors, forks and CI artifacts and logs too.)
 - Put `<meta name="robots" content="noarchive">` on pages with texcrets. It is a request, and a weak one:
   Google dropped it in 2024 with its cached pages, Bing uses it to keep content out of its AI answers, and the
   Internet Archive doesn't say that it follows it. `noindex` keeps the page out of search results altogether.
-- Ask the Internet Archive to exclude the site by mail to info@archive.org, with the URLs and period.
-  It stopped relying on `robots.txt` [in 2017](https://blog.archive.org/2017/04/17/robots-txt-meant-for-search-engines-dont-work-well-for-web-archives/).
+- Ask the Internet Archive to exclude the site by mail to info@archive.org, with the URLs and period. It
+  stopped relying on `robots.txt` [in
+  2017](https://blog.archive.org/2017/04/17/robots-txt-meant-for-search-engines-dont-work-well-for-web-archives/).
   Others (archive.today, Common Crawl, scrapers) have their own rules or none.
 
 ## Protecting the page
@@ -420,10 +435,11 @@ So keep old ciphertext from spreading:
 Whatever script runs on the page when you decrypt can read the result, and can use a security key you touch for it.
 So the page must run nothing else:
 
-- **Content-Security-Policy** (CSP): the policy above lets only texcret's scripts run, and blocks the usual ways to
-  send data elsewhere. It can't stop a script that runs anyway from opening another page with the text in its URL. Add only what your page needs. `'wasm-unsafe-eval'` is for Argon2id; it doesn't allow JavaScript's `eval`. The
-  `<meta>` must come before any script. If you can set HTTP headers, send the policy as one too, with
-  `frame-ancestors 'none'`, which a `<meta>` can't express.
+- **Content-Security-Policy** (CSP): the policy above lets only texcret's scripts run, and blocks the usual
+  ways to send data elsewhere. It can't stop a script that runs anyway from opening another page with the text
+  in its URL. Add only what your page needs. `'wasm-unsafe-eval'` is for Argon2id; it doesn't allow
+  JavaScript's `eval`. The `<meta>` must come before any script. If you can set HTTP headers, send the policy
+  as one too, with `frame-ancestors 'none'`, which a `<meta>` can't express.
 - **Trusted Types** (the last two directives) keep strings from becoming scripts, in browsers that have them; others
   ignore them.
 - **Checks in `texcret.js`**: it refuses to load keys, encrypt or decrypt if the page isn't secure (HTTPS), is inside
@@ -433,18 +449,18 @@ So the page must run nothing else:
   can't replace them. That needs it to be the first script and not deferred.
 
 The last two are only a second line: without a CSP, a script on the page can undo them, or remove `texcret.js`
-altogether. They also don't help if the page itself is replaced. The pages on https://aleksandr.vin/texcret/ itself
-(demo, bridge, enrollment) are not signed, and change with every deploy: host your own copy if that matters. Out of scope are browser extensions that can access the
-page, and a compromised browser or operating system: use a clean browser profile, without extensions, for texcrets
-that matter.
+altogether. They also don't help if the page itself is replaced. The pages on https://aleksandr.vin/texcret/
+itself (demo, bridge, enrollment) are not signed, and change with every deploy: host your own copy if that
+matters. Out of scope are browser extensions that can access the page, and a compromised browser or operating
+system: use a clean browser profile, without extensions, for texcrets that matter.
 
 ### Verifying a release
 
-Each version has a `manifest.json` with the SHA-384 of every file, signed with an SSH key.
-The private key is in the Secure Enclave of the maintainer's computer ([Secretive](https://secretive.dev)), not in CI, and
-can't be copied. The public key is in `allowed_signers` in this repository.
-Whoever controls the repository can change it and deploy, so get it once, compare it with another source if you can,
-and keep your copy: that is what later releases have to match.
+Each version has a `manifest.json` with the SHA-384 of every file, signed with an SSH key. The private key is
+in the Secure Enclave of the maintainer's computer ([Secretive](https://secretive.dev)), not in CI, and can't
+be copied. The public key is in `allowed_signers` in this repository. Whoever controls the repository can
+change it and deploy, so get it once, compare it with another source if you can, and keep your copy: that is
+what later releases have to match.
 
     V=X.Y.Z; B=https://aleksandr.vin/texcret/v$V
     curl -fO $B/manifest.json -fO $B/manifest.json.sig
@@ -452,10 +468,11 @@ and keep your copy: that is what later releases have to match.
     grep -E '"version"|"texcret.js"' manifest.json
     curl -f $B/texcret.js | openssl dgst -sha384 -binary | base64
 
-`allowed_signers` is your copy. The version must be the one you asked for (an old release has a valid signature too), the two hashes must be the same,
-and equal to the `integrity` on your page. That covers the libraries too: `texcret.js` has their hashes. It
-shows nothing about what the server sends to others, so let `integrity` check it on every load. The signature (ECDSA P-256) isn't
-post-quantum: it proves something only while nobody can break that. ML-DSA should replace it once OpenSSH has it.
+`allowed_signers` is your copy. The version must be the one you asked for (an old release has a valid
+signature too), the two hashes must be the same, and equal to the `integrity` on your page. That covers the
+libraries too: `texcret.js` has their hashes. It shows nothing about what the server sends to others, so let
+`integrity` check it on every load. The signature (ECDSA P-256) isn't post-quantum: it proves something only
+while nobody can break that. ML-DSA should replace it once OpenSSH has it.
 
 ## Development
 
@@ -515,15 +532,16 @@ For each release:
 2. Sign it with the command `prepare` prints, run `uv run python tools/release.py check`, and commit everything,
    `manifest.json.sig` included.
 3. Tag the merged commit `X.Y.Z` and release the CLI. Never move a released tag: pages that embed it would break.
-4. Deploy soon (the README already links to the new version): `gh workflow run static.yml`. It publishes `texcret.js` and `vendor/` of every release in `releases.txt` at
-   `/vX.Y.Z/`, and the current pages at the root. It stops if a tag, signature, hash or version is missing or wrong.
-   These checks are against mistakes; whoever can change this repository can change them.
+4. Deploy soon (the README already links to the new version): `gh workflow run static.yml`. It publishes
+   `texcret.js` and `vendor/` of every release in `releases.txt` at `/vX.Y.Z/`, and the current pages at the
+   root. It stops if a tag, signature, hash or version is missing or wrong. These checks are against mistakes;
+   whoever can change this repository can change them.
 5. `uv run python tools/release.py dev <next version>`. Until then, CI refuses any change to the released files.
 
-To take a bad release down (pages that embed it stop working), or to give up one that was prepared but never tagged, run
-`uv run python tools/release.py withdraw X.Y.Z`, then `dev <next version>` if it was the last one, commit and deploy. The
-root of the site has the current `texcret.js`, so fix that too.
+To take a bad release down (pages that embed it stop working), or to give up one that was prepared but never
+tagged, run `uv run python tools/release.py withdraw X.Y.Z`, then `dev <next version>` if it was the last one,
+commit and deploy. The root of the site has the current `texcret.js`, so fix that too.
 
-The key can't be backed up. For a new one (another Mac), add its line to `allowed_signers` and keep the old line, so that
-older releases still verify; if the old key was misused, remove its line and withdraw its releases. Don't put
-`valid-before` on an old line: old releases would stop verifying.
+The key can't be backed up. For a new one (another Mac), add its line to `allowed_signers` and keep the old
+line, so that older releases still verify; if the old key was misused, remove its line and withdraw its
+releases. Don't put `valid-before` on an old line: old releases would stop verifying.

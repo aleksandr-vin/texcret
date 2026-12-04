@@ -1460,7 +1460,7 @@ window.Texcret = {
         re.lastIndex = end;
       }
     };
-    const marker = (w) => String.raw`\[\s*texcret\s+${w}\s*\]\s*:\s*#`;
+    const marker = (w) => String.raw`\[\s*texcret\s*${w}\s*\]:\s*#`;
     const starts = new RegExp(marker("start"), "gi"), ends = new RegExp(marker("end"), "gi");
     let at = 0, e = null;
     for (let m; (m = starts.exec(text));) {

@@ -1,5 +1,7 @@
 # Texcret binary format
 
+What the format protects against and what not: [SECURITY.md](SECURITY.md).
+
 All integers are big-endian. All encryption is AES-256-GCM (12-byte IV, 16-byte tag).
 HKDF and HMAC use SHA-256. Every blob is base64-encoded when embedded in text.
 
@@ -25,8 +27,9 @@ Which one a writer produces is chosen at encryption time:
 
 - `texcret encrypt` (files), the browser's `Texcret.encrypt()` and `texcret texcret --per-block`
   write **sealed** blobs.
-- `texcret texcret` (default, per-document) writes one **document header** per Markdown file and
-  one **document block** per `{% texcret %}` block. A file may also contain sealed blocks.
+- `texcret texcret` (default, per-document) writes one **document header** per Markdown file (with
+  `--recipients`, one per run) and one **document block** per `{% texcret %}` block. A file may also contain
+  sealed blocks.
 
 ### Recipients
 
@@ -49,14 +52,16 @@ Password KDFs:
 | 0x01 | `iterations (4)`                                    | PBKDF2-HMAC-SHA256(password UTF-8, salt, iterations, 32)  |
 | 0x02 | `memoryKiB (4) \| iterations (4) \| parallelism (1)` | Argon2id v1.3(password UTF-8, salt, m, t, p), 32 bytes    |
 
+Passwords are used as their UTF-8 bytes, without Unicode normalization.
+
 Argon2id is RFC 9106 Argon2id, version 0x13, with no secret key and no associated data. Writers
 (the CLI and the browser) use Argon2id with `m = 65536` (64 MiB), `t = 3`, `p = 1`. PBKDF2 (0x01) is
 read-only: blobs written before Argon2id still open and no new recipient is created with it. (Adding
 blocks to a document keeps its header's recipients, so a PBKDF2 recipient stays until the file is
-detexcreted and texcreted again; `texcret texcret` warns.)
+rotated; `texcret texcret` warns.)
 
-Record sizes: largeBlob body 76 bytes, PRF body 88 bytes, X-Wing body 1188 bytes, PBKDF2 password body 81 bytes, Argon2id password body 86
-bytes.
+Record sizes: largeBlob body 76 bytes, PRF body 88 bytes, X-Wing body 1188 bytes, PBKDF2 password body 81
+bytes, Argon2id password body 86 bytes.
 
 Denial-of-service limits (readers reject the object):
 
@@ -154,9 +159,9 @@ prefix (9) | docId (16) | recipients | blockCount (2) | blockId (16) * blockCoun
 - `macKey = HKDF(ikm = docKey, salt = docId, info = "texcret/v3/header-mac", 32)`.
 - `tag = HMAC(macKey, every byte before the tag)`. A reader that unwraps `docKey` must verify
   the tag before using the key; a wrong tag is a hard error (the header was modified).
-- The block IDs are the document's blocks in document order (the manifest).
+- The block IDs are the document's blocks in document order (the manifest), at most 65,535.
 
-Writer randomness order: docId (16), docKey (32), then per recipient salt (16), wrapIv (12).
+Writer randomness order: docId (16), docKey (32), then per recipient as in a sealed blob.
 
 When new blocks are added to a document that already has a header, the writer unlocks the
 header, keeps its recipients byte-for-byte, and writes a new manifest and tag. Blocks that claim
@@ -177,8 +182,8 @@ Readers decrypt a document block only if its `blockId` is in the verified manife
 with the same `docId`. That catches blocks moved in from another document (different key), stale
 copies of a block (no longer listed) and, as a warning, deleted blocks (listed but absent).
 
-Identical copies of a header are treated as one. Two different headers with the same `docId` make
-every block of that document fail.
+Identical copies of a header are treated as one (a writer updates all of them). Two different headers with the
+same `docId` make every block of that document fail.
 
 A file can hold several documents. A writer that has only public keys can't change an existing header
 (its tag needs the document key), so `texcret texcret --recipients` puts new blocks in a document of
@@ -187,6 +192,7 @@ public keys can make such a header, and knows its document key.
 
 Not detected:
 
+- anything about where a **sealed** object is: it can be moved, copied, deleted, or replaced by an older one;
 - who wrote a document or sealed blob with X-Wing recipients: anyone with the public keys can write one.
   Public-key recipients give confidentiality, not sender authenticity;
 - a whole document (header and its blocks) deleted from a file that holds several;
@@ -210,12 +216,18 @@ VFhDMwAAAwIA...
 [Texcret end]: #
 ```
 
+The plaintext is UTF-8. A block is `\n?\[\s*Texcret\s*start\s*\]:\s*#(.*?)\[\s*Texcret\s*end\s*\]:\s*#\n?` in
+any case, with `.` matching newlines too. A block ends at the first end marker. Writers put a newline before
+the start marker and after the end one, which belong to the block. The CLI reads only marked blocks. In pasted
+text the browser uses the same markers, and also finds unmarked ones, by the base64 of their magic
+(`VFhDMwAA`, v2 `WUtMQjIA`); in a page's text it looks only for that.
+
 `texcret texcret` puts the header immediately before the first block of the document.
 `texcret detexcret` drops the header once none of its blocks is left encrypted, so the next
 `texcret texcret` starts a new document with the current recipients.
 
 In the browser, a decrypted header's text is replaced with nothing; headers are processed before
-blocks.
+blocks. In pasted text a header stays while something that didn't open may need it.
 
 ## v2 (legacy, read-only)
 
@@ -224,5 +236,8 @@ MAGIC "YKLB2\0" (6) | dataIv (12) | nameLen (2) | name | recipCount (2) |
   { salt (16) | wrapIv (12) | wrapLen (2) | wrappedKey }* | ciphertext
 ```
 
-No AAD anywhere, no recipient types: each recipient is tried as a largeBlob secret and as a
-password. PBKDF2 iterations are fixed at 200,000.
+`ciphertext` is AES-GCM with a random 32-byte data key and `dataIv`; each `wrappedKey` is that key, AES-GCM
+encrypted under a recipient's wrap key and `wrapIv`. No AAD anywhere, so the name and the header aren't
+authenticated. No recipient types: each recipient is tried as a largeBlob secret (wrap key as for type 0x00)
+and as a password (PBKDF2-HMAC-SHA256, 200,000 iterations). Readers have no limits on the number of
+recipients.

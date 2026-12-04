@@ -324,7 +324,7 @@ test("words after a texcret, spellings of the markers, and wrapped lines", async
       assert.equal(await Texcret.decryptText(`${t}\n\n${t}`), `${x}\n\n${x}`);
     }
     assert.equal(await Texcret.decryptText(`${ct}\nEND OF FILE`), `${x}\nEND OF FILE`);
-    assert.equal(await Texcret.decryptText(`Intro [Texcret start]: # \n[ texcret START ] :  #\n${wrapped}\n\n[TEXCRET end]: #\nend`),
+    assert.equal(await Texcret.decryptText(`Intro [Texcret start]: # \n[ texcret START ]:  #\n${wrapped}\n\n[TEXCRET end]: #\nend`),
       `Intro [Texcret start]: # \n${x}\nend`);
   }
 });
