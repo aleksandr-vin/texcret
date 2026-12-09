@@ -379,16 +379,33 @@ def test_redirect_replaces_the_pages_and_keeps_everything_else(repo, site):
     assert pages == sorted(p.name for p in PAGES)
     for name in pages:
         text = (out / name).read_text()
+        assert '<meta name="robots" content="noindex">' in text
+        assert re.findall(r"<[^>]*\s(?:on\w+|style)\s*=", text) == [] and "<style" not in text
+        if name == "bridge.html":
+            continue
         to = "https://texcret.example.org/" + ("" if name == "index.html" else name)
         policy = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)">', text)[1]
         assert "default-src 'none'" in policy and "script-src 'self';" in policy
         assert text.index("Content-Security-Policy") < text.index("<script")
         assert re.findall(r"<script[^>]*>", text) == [f'<script src="redirect.js" data-to="{to}">']
         assert f'<meta http-equiv="refresh" content="0; url={to}">' in text and f'<a href="{to}">' in text
-        assert '<meta name="robots" content="noindex">' in text
-        assert re.findall(r"<[^>]*\s(?:on\w+|style)\s*=", text) == [] and "<style" not in text
     with pytest.raises(ValueError, match="already"):
         release.redirect(out, "https://texcret.example.org")
+
+
+@pytest.mark.parametrize("target,command", [
+    ("https://texcret.example.org/", "texcret load-secrets --origin https://texcret.example.org</pre>"),
+    ("https://example.org/new", "texcret load-secrets --origin https://example.org --bridge-base-path /new</pre>"),
+])
+def test_redirect_leaves_the_bridge_where_the_cli_sent_it(repo, site, target, command):
+    """The CLI takes secrets only from its --origin: on the new site the old command would load keys for nothing."""
+    out = site(repo)
+    release.redirect(out, target)
+    text = (out / "bridge.html").read_text()
+    policy = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)">', text)[1]
+    assert "default-src 'none'" in policy and "script-src" not in policy
+    assert "<script" not in text and "refresh" not in text
+    assert command in text and f'<a href="{target.rstrip("/")}/">' in text
 
 
 @pytest.mark.parametrize("target", ["http://texcret.example.org", "https://x.org/a b", 'https://x.org/"', "https://x.org/?q", "texcret.example.org"])

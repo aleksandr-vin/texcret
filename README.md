@@ -19,8 +19,8 @@ Go to [https://texcret.aleksandr.vin/demo.html](https://texcret.aleksandr.vin/de
 ### Moving from aleksandr.vin/texcret
 
 The site moved from https://aleksandr.vin/texcret/ to https://texcret.aleksandr.vin. The old pages send you to
-the same page there, with the query and fragment. The scripts and releases at the old address stay, for pages
-that embed them.
+the same page there, with the query and fragment, except the bridge: it says how to run `load-secrets` now.
+The scripts and releases at the old address stay, for pages that embed them.
 
 - Security keys and passkeys registered on the old site keep working: the new one sets the RP ID to
   `aleksandr.vin` (`data-texcret-rp-id`, see [Secrets providers](#secrets-providers)), as before.

@@ -28,6 +28,7 @@ import tarfile
 import tempfile
 import tomllib
 from pathlib import Path
+from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST, SIGNATURE, LIST = "manifest.json", "manifest.json.sig", "releases.txt"
@@ -260,13 +261,26 @@ STUB = """<!doctype html>
 <meta http-equiv="refresh" content="0; url={to}">
 <p>This page has moved to <a href="{to}">{to}</a>.</p>
 """
-# The query and fragment go along: the CLI's link to the bridge has its token there.
+# The query and fragment go along: the pages read the user's name and email there.
 REDIRECT_JS = "location.replace(document.currentScript.dataset.to + location.search + location.hash);\n"
+# The bridge doesn't go along: the CLI takes secrets only from the origin it was given, so on the new site
+# the user would load their keys, and then the CLI would refuse them.
+BRIDGE_STUB = """<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="robots" content="noindex">
+<title>Moved</title>
+<p>This site has moved to <a href="{site}">{site}</a>. Nothing was sent to the CLI.</p>
+<p>Stop the command (Ctrl-C) and run it again like this, without the old <code>--bridge-base-path</code>, and
+with your other options (such as <code>--cert</code>, <code>--key</code> and <code>--epoch</code>):</p>
+<pre>{command}</pre>
+<p>It stores the secrets for that origin; see the README, "Moving from aleksandr.vin/texcret".</p>
+"""
 
 
 def redirect(out: Path, target: str) -> None:
     """Replace the pages at the root of an assembled site with ones that send to the same page at target
-    (GitHub Pages can't redirect). Scripts, styles, vendor/ and vX.Y.Z/ stay: other pages embed them, and
+    (GitHub Pages can't redirect), and the bridge with one that says how to call the CLI now. Scripts, styles, vendor/ and vX.Y.Z/ stay: other pages embed them, and
     their integrity can't be checked through a redirect."""
     if not TARGET_RE.fullmatch(target):
         raise ValueError(f"{target!r} is not an https URL")
@@ -275,9 +289,17 @@ def redirect(out: Path, target: str) -> None:
     pages = sorted(out.glob("*.html"))
     if not pages:
         raise ValueError(f"no pages in {out}")
+    url = urlparse(target)
+    command = f"texcret load-secrets --origin https://{url.netloc}"
+    if url.path.strip("/"):
+        command += " --bridge-base-path /" + url.path.strip("/")
     for page in pages:
         to = target.rstrip("/") + "/" + ("" if page.name == "index.html" else page.name)
-        page.write_text(STUB.format(to=html.escape(to)), encoding="utf-8")
+        if page.name == "bridge.html":
+            text = BRIDGE_STUB.format(site=html.escape(target.rstrip("/") + "/"), command=html.escape(command))
+        else:
+            text = STUB.format(to=html.escape(to))
+        page.write_text(text, encoding="utf-8")
     (out / "redirect.js").write_text(REDIRECT_JS, encoding="utf-8")
 
 
