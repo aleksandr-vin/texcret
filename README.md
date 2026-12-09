@@ -44,9 +44,9 @@ You can place your *texcrets* anywhere on your HTML page. Add this to its `<head
 with your site in `data-texcret-origin`:
 
 ```html
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://texcret.aleksandr.vin/vX.Y.Z/ 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types texcret">
-<script src="https://texcret.aleksandr.vin/vX.Y.Z/texcret.js"
-        integrity="sha384-..." crossorigin="anonymous"
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://texcret.aleksandr.vin/v0.8.0/ 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types texcret">
+<script src="https://texcret.aleksandr.vin/v0.8.0/texcret.js"
+        integrity="sha384-dL5XVzOPcqeWUSgF/3S7VZRODnCl5lBahqvo92KyfsFDGDrewYNtdR7AzXUQbeMy" crossorigin="anonymous"
         data-texcret-auto data-texcret-origin="https://your.site"></script>
 ```
 

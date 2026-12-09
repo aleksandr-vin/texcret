@@ -1,0 +1,21 @@
+{
+ "version": "0.8.0",
+ "files": {
+  "texcret.js": "sha384-dL5XVzOPcqeWUSgF/3S7VZRODnCl5lBahqvo92KyfsFDGDrewYNtdR7AzXUQbeMy",
+  "vendor/eff-large-wordlist-2016-07-18.js": "sha384-O9tqYGwThxQqe48zYQFALQOjanNWodDTC6bq+RMRP499ttEASg43Yw5ogkQS+A37",
+  "vendor/hash-wasm-4.12.0/LICENSE": "sha384-xoaITQnonp3lM92KO4VrQ3KV+/ikwaRjMu0zSo4LjOe+Z0tuL5wFyAc/hYtuzpp+",
+  "vendor/hash-wasm-4.12.0/argon2.umd.min.js": "sha384-5Ko+VxfxD9Knf3Pn2bwveToX4HXIJbELnxOrB+QeQXqb9kdai/8fEQsPZPZhR650",
+  "vendor/noble-post-quantum-0.7.1/LICENSE-noble-curves": "sha384-a19tauEwIs1iP+2eFZxRsChHXNFBtRprDPX8zuYyn/tuG+DeZzAzH1Fv/gHlGrk7",
+  "vendor/noble-post-quantum-0.7.1/LICENSE-noble-hashes": "sha384-a19tauEwIs1iP+2eFZxRsChHXNFBtRprDPX8zuYyn/tuG+DeZzAzH1Fv/gHlGrk7",
+  "vendor/noble-post-quantum-0.7.1/LICENSE-noble-post-quantum": "sha384-stGrzZvXnRzM6339jRLBa9ZpS1IQALbeopSTakIYmNrnPD03C1oY3YtooL2y5YfN",
+  "vendor/noble-post-quantum-0.7.1/xwing.js": "sha384-H0p2hwRixjUp82QKGYEt/ox5YDTfnFn+uSjT12tXrv+ZkcC+p5ukdVJK+Eh2V9uV",
+  "vendor/zxcvbn-ts-core-4.2.0/LICENSE.txt": "sha384-qIP3XNPnNSNwEOGKRXcgbIqMd1fwxJXqbMzIYailGVSu3875Ktu8lsRag9IWgqUP",
+  "vendor/zxcvbn-ts-core-4.2.0/zxcvbn-ts.js": "sha384-bWwtz+cyfrZp0e7BltI0uXc9mw/SBMhHhRkgkbD3PgSS/488TCXvowq31isVMJZD",
+  "vendor/zxcvbn-ts-language-common-4.1.3/LICENSE.txt": "sha384-qIP3XNPnNSNwEOGKRXcgbIqMd1fwxJXqbMzIYailGVSu3875Ktu8lsRag9IWgqUP",
+  "vendor/zxcvbn-ts-language-common-4.1.3/zxcvbn-ts.js": "sha384-V3AhjDbjcuDyScYK/rPhojlu//ABBaiqUYLlqo97iVZwWU5+8Q0J2uKoiprgaF+K",
+  "vendor/zxcvbn-ts-language-en-4.1.1/LICENSE.txt": "sha384-qIP3XNPnNSNwEOGKRXcgbIqMd1fwxJXqbMzIYailGVSu3875Ktu8lsRag9IWgqUP",
+  "vendor/zxcvbn-ts-language-en-4.1.1/NOTICE.md": "sha384-zrND4i0Lnh5Vb/jp5sEDqeID5aaxgsR8o+BJX/M6myW1cVIenwoFklPJug+GfVLJ",
+  "vendor/zxcvbn-ts-language-en-4.1.1/THIRD_PARTY_LICENSES.md": "sha384-wTwKCvsUZqErnkWmBW0vEzi9yVW39fkJgr3pBieeRFiv6W60WgMeAs7XQ4v9ftZ0",
+  "vendor/zxcvbn-ts-language-en-4.1.1/zxcvbn-ts.js": "sha384-NGSMeYedPuH+Jgm5JksvuJ5xrV2egz9uULsg0AQ4DtF62CZfQjPAdXi+soYitTOV"
+ }
+}
