@@ -34,8 +34,8 @@ MANIFEST, SIGNATURE, LIST = "manifest.json", "manifest.json.sig", "releases.txt"
 SIGNERS, SIGNER = "allowed_signers", "texcret-release"  # SIGNER: the principal, and the namespace
 VERSION_RE = re.compile(r'^(  VERSION: ")([^"]*)(")', re.M)
 RELEASE_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
-URL_RE = re.compile(r"(https://aleksandr\.vin/texcret/v)(X\.Y\.Z|[0-9]+\.[0-9]+\.[0-9]+)(/)")
-SRI_RE = re.compile(r'(src="https://aleksandr\.vin/texcret/v[^"]*/texcret\.js"\s+integrity=")(sha384-[^"]*)(")')
+URL_RE = re.compile(r"(https://texcret\.aleksandr\.vin/v)(X\.Y\.Z|[0-9]+\.[0-9]+\.[0-9]+)(/)")
+SRI_RE = re.compile(r'(src="https://texcret\.aleksandr\.vin/v[^"]*/texcret\.js"\s+integrity=")(sha384-[^"]*)(")')
 
 
 def sha384(data: bytes) -> str:

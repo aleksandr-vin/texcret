@@ -115,7 +115,7 @@ def test_before_the_first_release(empty, site):
 def test_prepare_fills_in_the_version_and_hash(repo):
     text = (repo / "README.md").read_text()
     assert f'integrity="{release.sha384((repo / "public/texcret.js").read_bytes())}"' in text
-    assert "https://aleksandr.vin/texcret/v1.2.3/texcret.js" in text and "texcret/vX.Y.Z/" not in text
+    assert "https://texcret.aleksandr.vin/v1.2.3/texcret.js" in text and "aleksandr.vin/vX.Y.Z/" not in text
     m = json.loads((repo / "public/manifest.json").read_text())
     assert m["version"] == "1.2.3" and "texcret.js" in m["files"]
     assert all(n == "texcret.js" or n.startswith("vendor/") for n in m["files"])
@@ -250,7 +250,7 @@ def test_withdrawing_the_last_release(repo, site):
     assert (repo / "README.md").read_text() == first  # the one before it
     assert [x.name for x in site(repo).glob("v[0-9]*")] == ["v1.2.3"]
     release.withdraw(repo, "1.2.3")
-    assert "texcret/vX.Y.Z/" in (repo / "README.md").read_text()
+    assert "https://texcret.aleksandr.vin/vX.Y.Z/" in (repo / "README.md").read_text()
     (repo / "allowed_signers").write_text("")  # the key was stolen
     release.check(repo)
     assert not list(site(repo).glob("v[0-9]*"))

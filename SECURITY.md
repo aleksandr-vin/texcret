@@ -81,7 +81,10 @@ page](README.md#protecting-the-page).
 
 - Don't put other applications, or user content, on an origin (or RP ID) that has texcrets.
 - Signed releases and `integrity` protect pages that embed a version of `texcret.js`. The pages on
-  aleksandr.vin are not signed.
+  texcret.aleksandr.vin are not signed.
+- The site's credentials have the RP ID aleksandr.vin (`data-texcret-rp-id`, kept from when it was at
+  aleksandr.vin/texcret), so a page on aleksandr.vin or on any of its subdomains can ask for them, not only one
+  on texcret.aleksandr.vin.
 
 ### People who can change the source
 
@@ -112,7 +115,8 @@ page](README.md#protecting-the-page).
 
 Browsers give a credential's keys to whoever serves its host name. A new owner of the domain, with a page you
 open and a few touches, gets every epoch key and the X-Wing seed, for all the ciphertext they have kept. Keep
-the domain, or rotate to other credentials first; copies made before stay at risk.
+the domain, or rotate to other credentials first; copies made before stay at risk. For the site's credentials
+that domain is aleksandr.vin, with all its subdomains.
 
 ### A compromised device or browser
 

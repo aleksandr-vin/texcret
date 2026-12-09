@@ -14,7 +14,21 @@ What it protects, against whom, and what it doesn't: [SECURITY.md](SECURITY.md).
 
 ## Live demo
 
-Go to [https://aleksandr.vin/texcret/demo.html](https://aleksandr.vin/texcret/demo.html) for live demo.
+Go to [https://texcret.aleksandr.vin/demo.html](https://texcret.aleksandr.vin/demo.html) for live demo.
+
+### Moving from aleksandr.vin/texcret
+
+The site moved from https://aleksandr.vin/texcret/ to https://texcret.aleksandr.vin. The old pages send you to
+the same page there, with the query and fragment. The scripts and releases at the old address stay, for pages
+that embed them.
+
+- Security keys and passkeys registered on the old site keep working: the new one sets the RP ID to
+  `aleksandr.vin` (`data-texcret-rp-id`, see [Secrets providers](#secrets-providers)), as before.
+- `--security-key --origin https://aleksandr.vin` works as before.
+- `load-secrets` needs `--origin https://texcret.aleksandr.vin` (and no `--bridge-base-path`): the CLI only
+  takes secrets from the bridge page's own origin. It stores them for that origin, so give the other commands
+  the same one, and `--rp-id aleksandr.vin` with `--security-key`. Secrets loaded before stay under
+  `https://aleksandr.vin`.
 
 ## Usage
 
@@ -30,8 +44,8 @@ You can place your *texcrets* anywhere on your HTML page. Add this to its `<head
 with your site in `data-texcret-origin`:
 
 ```html
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://aleksandr.vin/texcret/vX.Y.Z/ 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types texcret">
-<script src="https://aleksandr.vin/texcret/vX.Y.Z/texcret.js"
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src https://texcret.aleksandr.vin/vX.Y.Z/ 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types texcret">
+<script src="https://texcret.aleksandr.vin/vX.Y.Z/texcret.js"
         integrity="sha384-..." crossorigin="anonymous"
         data-texcret-auto data-texcret-origin="https://your.site"></script>
 ```
@@ -39,7 +53,7 @@ with your site in `data-texcret-origin`:
 `vX.Y.Z` and the hash are those of a release, filled in here when one is made. (While they are `X.Y.Z` and
 `sha384-...`, no release has versioned files yet.) A version's files never change, and the browser refuses
 the script if its hash is different. Better still, copy the release's files to your own site and use
-`script-src 'self' 'wasm-unsafe-eval'`. Don't link to `https://aleksandr.vin/texcret/texcret.js`: it changes
+`script-src 'self' 'wasm-unsafe-eval'`. Don't link to `https://texcret.aleksandr.vin/texcret.js`: it changes
 with every deploy, so whoever controls that site could change what runs on your page. See
 [Protecting the page](#protecting-the-page).
 
@@ -52,6 +66,11 @@ Want to encrypt/decrypt or _texcret/detexcret_ files from CLI? — Possible, see
 
 All secrets except passwords are bond to origin of the page, works in secure context (over HTTPS). So you'll
 need to register key from the same origin, which you plan to use them.
+
+More exactly, to its RP ID: the host name, or with `data-texcret-rp-id` on the `<script>` tag a domain above it.
+https://texcret.aleksandr.vin has `data-texcret-rp-id="aleksandr.vin"`, so its keys are those of aleksandr.vin,
+and any page on aleksandr.vin or its subdomains can ask for them. Anything that isn't the host name or a domain
+above it is refused. `Texcret.rpId` has the one in use; the CLI takes `--rp-id`.
 
 ### Security keys and passkeys
 
@@ -102,7 +121,7 @@ To be sure before you encrypt with a security key in a browser, check it against
 
 1. Register a PRF credential on the key, open `prf-check.html` on the same site, and press 1 to 4.
 2. From a checkout of this repo, with the key plugged in over USB:
-   `uv run python tools/prf_check.py https://<host>`
+   `uv run python tools/prf_check.py https://<rp>`, with the RP ID the page shows (`rp ...`)
 3. Lines 1, 3 and 4 must show the same fingerprints as the "correct" line for the same `cred`, and line
    2 the same two swapped. A match with "if it hashed twice" is the bug above.
 
@@ -178,7 +197,7 @@ That will open an https-served page (see [public/index.html](public/index.html))
 or continue on mac.
 
 If you want to access a demo page (same as live demo
-[https://aleksandr.vin/texcret/demo.html](https://aleksandr.vin/texcret/demo.html)), you can add `demo.html`
+[https://texcret.aleksandr.vin/demo.html](https://texcret.aleksandr.vin/demo.html)), you can add `demo.html`
 to the url that was opened when `./web.sh` was started.
 
 ## CLI
@@ -240,10 +259,10 @@ CLI tool will store them (encrypted) as *texcret* in *~/.config/texcrets/secrets
 
 The command to load the secrets is this:
 
-    texcret load-secrets --origin https://aleksandr.vin --bridge-base-path /texcret
+    texcret load-secrets --origin https://texcret.aleksandr.vin
 
-Check help for options. You'll need cert and key for the local server, see *Running locally* section above in
-this documentation.
+Check help for options (`--bridge-base-path` if the bridge isn't at the root of the origin). You'll need cert
+and key for the local server, see *Running locally* section above in this documentation.
 
 Beware that bridge page will self-encrypt secrets, so to use them you'll need a password: an extra one you
 loaded on the bridge page before sending secrets back to the CLI, which you then provide to the commands that
@@ -261,8 +280,8 @@ With a security key plugged in over USB, no bridge page and no stored secrets ar
     texcret texcret --security-key --origin https://aleksandr.vin --in-file docs.md
     texcret detexcret --security-key --origin https://aleksandr.vin --in-file docs.md
 
-It uses the PRF credentials registered on a page of that origin (RP ID = the host name) and asks for the key's
-PIN and a touch. If secrets are stored for the origin too, they must open (give their password, or
+It uses the PRF credentials registered on a page of that origin (RP ID = the host name, or `--rp-id`) and asks
+for the key's PIN and a touch. If secrets are stored for the origin too, they must open (give their password, or
 `--no-force-secrets` to leave them out). On Windows, run it as administrator. `encrypt` and `decrypt` take the
 option too.
 
@@ -280,13 +299,13 @@ To check it with a real key:
 
 Once you loaded secrets, you can list them with:
 
-    texcret list-secrets --origin https://aleksandr.vin
+    texcret list-secrets --origin https://texcret.aleksandr.vin
 
 ### Encrypt files locally
 
 Encryption is done with:
 
-    texcret encrypt --origin https://aleksandr.vin --password - file.tar.gz
+    texcret encrypt --origin https://texcret.aleksandr.vin --password - file.tar.gz
 
 Which will create a *file.tar.gz.enc*, for the secrets stored for the origin; the password opens them. To use
 a password itself, see [A passphrase recipient](SECURITY.md#a-passphrase-recipient-and-recovering-with-it).
@@ -295,7 +314,7 @@ a password itself, see [A passphrase recipient](SECURITY.md#a-passphrase-recipie
 
 Decryption is done with:
 
-    texcret decrypt --origin https://aleksandr.vin --password - file.tar.gz.enc
+    texcret decrypt --origin https://texcret.aleksandr.vin --password - file.tar.gz.enc
 
 ### Create *texcrets* in files
 
@@ -309,7 +328,7 @@ This text must be secured
 
 Then you run:
 
-    texcret texcret --origin https://aleksandr.vin --password - --in-file docs.md
+    texcret texcret --origin https://texcret.aleksandr.vin --password - --in-file docs.md
 
 It will replace markup blocks with *texcret* blocks, see next section on how to *detexcret* them back.
 
@@ -322,7 +341,7 @@ the new blocks to it (the loaded secrets/passwords must open it).
 Use `--per-block` to make every block self-contained (its own recipients, can be copied to another
 file on its own):
 
-    texcret texcret --per-block --origin https://aleksandr.vin --password - --in-file docs.md
+    texcret texcret --per-block --origin https://texcret.aleksandr.vin --password - --in-file docs.md
 
 The byte format is described in [FORMAT.md](FORMAT.md). Files and blocks written before v3 (`WUtMQjIA…`)
 still decrypt; everything new is written as v3 (`VFhDMwAA…`).
@@ -341,7 +360,7 @@ WUtMQjIASxrk8R5NUTHg7sJ1AAMtLS0AAeaug2XOZ6mnjZl0CtI81+T7mHVkuuSy2lhelYkAMBD+OGpm
 
 Can be *detexcreted* with reverse call:
 
-    texcret detexcret --origin https://aleksandr.vin --password - --in-file docs.md
+    texcret detexcret --origin https://texcret.aleksandr.vin --password - --in-file docs.md
 
 That should render the original file.
 
@@ -449,7 +468,7 @@ So the page must run nothing else:
   can't replace them. That needs it to be the first script and not deferred.
 
 The last two are only a second line: without a CSP, a script on the page can undo them, or remove `texcret.js`
-altogether. They also don't help if the page itself is replaced. The pages on https://aleksandr.vin/texcret/
+altogether. They also don't help if the page itself is replaced. The pages on https://texcret.aleksandr.vin
 itself (demo, bridge, enrollment) are not signed, and change with every deploy: host your own copy if that
 matters. Out of scope are browser extensions that can access the page, and a compromised browser or operating
 system: use a clean browser profile, without extensions, for texcrets that matter.
@@ -462,7 +481,7 @@ be copied. The public key is in `allowed_signers` in this repository. Whoever co
 change it and deploy, so get it once, compare it with another source if you can, and keep your copy: that is
 what later releases have to match.
 
-    V=X.Y.Z; B=https://aleksandr.vin/texcret/v$V
+    V=X.Y.Z; B=https://texcret.aleksandr.vin/v$V
     curl -fO $B/manifest.json -fO $B/manifest.json.sig
     ssh-keygen -Y verify -f allowed_signers -I texcret-release -n texcret-release -s manifest.json.sig < manifest.json
     grep -E '"version"|"texcret.js"' manifest.json
@@ -504,8 +523,9 @@ file from the npm tarball (`npm pack <name>@<version>`) the same way, then updat
 X-Wing (`public/vendor/noble-post-quantum-0.7.1/`) is bundled from pinned npm versions by
 `tools/vendor_xwing.sh`, and checked against the draft's test vectors like the Python one.
 
-Pages that embed `texcret.js` from another origin need it served with CORS (GitHub Pages does). Pages opened
-from `file://` can't load their scripts under the Content-Security-Policy; serve them over HTTP(S).
+Pages that embed `texcret.js` from another origin need it served with CORS (GitHub Pages does, and so must
+texcret.aleksandr.vin). Pages opened from `file://` can't load their scripts under the Content-Security-Policy;
+serve them over HTTP(S).
 
 The pages have no inline scripts or styles, and a Content-Security-Policy each; `tests/python/test_release.py` and
 the browser tests check that. The README's hash, `public/manifest.json` and the versions belong to the last release.
@@ -531,11 +551,13 @@ For each release:
    in `releases.txt`.
 2. Sign it with the command `prepare` prints, run `uv run python tools/release.py check`, and commit everything,
    `manifest.json.sig` included.
-3. Tag the merged commit `X.Y.Z` and release the CLI. Never move a released tag: pages that embed it would break.
-4. Deploy soon (the README already links to the new version): `gh workflow run static.yml`. It publishes
-   `texcret.js` and `vendor/` of every release in `releases.txt` at `/vX.Y.Z/`, and the current pages at the
-   root. It stops if a tag, signature, hash or version is missing or wrong. These checks are against mistakes;
-   whoever can change this repository can change them.
+3. Release the CLI, then tag the merged commit `X.Y.Z`. Never move a released tag: pages that embed it would break.
+4. Pushing the tag deploys https://texcret.aleksandr.vin (`.gitea/workflows/site.yml` starts the build in the
+   `texcret-site` repository, which runs `tools/release.py site`). It publishes `texcret.js` and `vendor/` of
+   every release in `releases.txt` at `/vX.Y.Z/`, and the current pages at the root. It stops if a tag,
+   signature, hash or version is missing or wrong. These checks are against mistakes; whoever can change this
+   repository can change them. `gh workflow run static.yml` does the same for https://aleksandr.vin/texcret/,
+   whose pages send to the new site.
 5. `uv run python tools/release.py dev <next version>`. Until then, CI refuses any change to the released files.
 
 To take a bad release down (pages that embed it stop working), or to give up one that was prepared but never
