@@ -367,6 +367,44 @@ def test_command_line(repo, monkeypatch, capsys):
     assert release.main(["site"]) == 2
 
 
+def test_redirect_replaces_the_pages_and_keeps_everything_else(repo, site):
+    out = site(repo)
+    kept = {p: p.read_bytes() for p in out.rglob("*") if p.is_file() and not (p.parent == out and p.suffix == ".html")}
+    assert any(p.name == "texcret.js" and p.parent.name == "v1.2.3" for p in kept)
+    release.redirect(out, "https://texcret.example.org/")
+    assert {p: p.read_bytes() for p in kept} == kept
+    assert (out / "redirect.js").read_text() == release.REDIRECT_JS
+    assert "location.search + location.hash" in release.REDIRECT_JS
+    pages = sorted(p.name for p in out.glob("*.html"))
+    assert pages == sorted(p.name for p in PAGES)
+    for name in pages:
+        text = (out / name).read_text()
+        to = "https://texcret.example.org/" + ("" if name == "index.html" else name)
+        policy = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)">', text)[1]
+        assert "default-src 'none'" in policy and "script-src 'self';" in policy
+        assert text.index("Content-Security-Policy") < text.index("<script")
+        assert re.findall(r"<script[^>]*>", text) == [f'<script src="redirect.js" data-to="{to}">']
+        assert f'<meta http-equiv="refresh" content="0; url={to}">' in text and f'<a href="{to}">' in text
+        assert '<meta name="robots" content="noindex">' in text
+        assert re.findall(r"<[^>]*\s(?:on\w+|style)\s*=", text) == [] and "<style" not in text
+    with pytest.raises(ValueError, match="already"):
+        release.redirect(out, "https://texcret.example.org")
+
+
+@pytest.mark.parametrize("target", ["http://texcret.example.org", "https://x.org/a b", 'https://x.org/"', "https://x.org/?q", "texcret.example.org"])
+def test_redirect_refuses_odd_targets(repo, site, target):
+    out = site(repo)
+    with pytest.raises(ValueError, match="not an https URL"):
+        release.redirect(out, target)
+    assert not (out / "redirect.js").exists()
+
+
+def test_redirect_command_line(repo, site):
+    out = site(repo)
+    assert release.main(["redirect", str(out), "https://texcret.example.org"]) == 0
+    assert release.main(["redirect", str(out)]) == 2
+
+
 @pytest.mark.parametrize("page", PAGES, ids=lambda p: p.name)
 def test_pages_have_a_csp_and_nothing_inline(page):
     text = page.read_text(encoding="utf-8")
