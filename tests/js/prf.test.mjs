@@ -654,3 +654,45 @@ test("seeds are zeroed when the X-Wing code can't load", async () => {
   assert.equal(results.length, 2);
   assert.ok(results.every((b) => new Uint8Array(b).every((x) => x === 0)));
 });
+
+// data-texcret-rp-id (#22): the site moved from aleksandr.vin/texcret to a subdomain, and its keys stay usable.
+function onHost(hostname, dataset = {}) {
+  const auth = fakeAuthenticator([]);
+  return { auth, ...load(auth, { location: { hostname }, document: { ...pageDoc(), currentScript: { dataset } } }) };
+}
+
+test("the RP ID is the host name by default", async () => {
+  const { auth, Texcret } = onHost("example.org");
+  assert.equal(Texcret.rpId, "example.org");
+  assert.equal(Texcret.refused, null);
+  await Texcret.registerPrfCredential(null, { kem: true });
+  const [[, created]] = auth.calls;
+  assert.equal(created.rp.id, "example.org");
+  assert.deepEqual(gets(auth).map((g) => g.rpId), ["example.org", "example.org"]);
+});
+
+test("data-texcret-rp-id names a domain above the page's, for every create and get", async () => {
+  for (const [host, rp] of [["texcret.example.org", "example.org"], ["a.b.example.org", "example.org"], ["example.org", "example.org"]]) {
+    const { auth, Texcret } = onHost(host, { texcretRpId: rp });
+    assert.equal(Texcret.refused, null, host);
+    assert.equal(Texcret.rpId, rp);
+    assert.throws(() => { Texcret.rpId = host; }, TypeError);
+    assert.equal(Texcret.rp.id, rp); // set by load()
+    Texcret.rp = { id: host, name: "n" }; // a page's own rp doesn't change it
+    await Texcret.registerPrfCredential(null, { epochs: [2], kem: true });
+    await Texcret.authenticate(null, { epochs: [3] });
+    const created = auth.calls.filter(([c]) => c === "create").map(([, o]) => o.rp);
+    assert.deepEqual(created, [{ id: rp, name: "n" }]);
+    assert.ok(gets(auth).length >= 4 && gets(auth).every((g) => g.rpId === rp), host);
+  }
+});
+
+test("an RP ID that isn't the host name or a domain above it is refused", async () => {
+  for (const rp of ["other.org", "xample.org", "texcret.example.org.evil", "www.texcret.example.org", "", ".example.org"]) {
+    const { auth, Texcret } = onHost("texcret.example.org", { texcretRpId: rp });
+    assert.match(Texcret.refused, /RP ID/, rp);
+    await Texcret.authenticate();
+    await Texcret.registerPrfCredential();
+    assert.equal(auth.calls.length, 0, rp);
+  }
+});

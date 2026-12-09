@@ -1,9 +1,10 @@
 <!doctype html>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types texcret">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>PRF check</title>
 <link rel="stylesheet" href="prf-check.css">
+<script src="texcret.js"></script><!-- only for its RP ID (data-texcret-rp-id) -->
 <script defer src="prf-check.js"></script>
 <!-- Compare with `uv run python tools/prf_check.py https://<host>`; see the README. -->
 <h3>PRF check</h3>
