@@ -552,13 +552,16 @@ For each release:
 2. Sign it with the command `prepare` prints, run `uv run python tools/release.py check`, and commit everything,
    `manifest.json.sig` included.
 3. Release the CLI, then tag the merged commit `X.Y.Z`. Never move a released tag: pages that embed it would break.
-4. Pushing the tag deploys https://texcret.aleksandr.vin (`.gitea/workflows/site.yml` starts the build in the
-   `texcret-site` repository, which runs `tools/release.py site`). It publishes `texcret.js` and `vendor/` of
-   every release in `releases.txt` at `/vX.Y.Z/`, and the current pages at the root. It stops if a tag,
-   signature, hash or version is missing or wrong. These checks are against mistakes; whoever can change this
-   repository can change them. `gh workflow run static.yml` does the same for https://aleksandr.vin/texcret/,
-   whose pages send to the new site.
-5. `uv run python tools/release.py dev <next version>`. Until then, CI refuses any change to the released files.
+4. Pushing the tag deploys that tag's pages to https://texcret.aleksandr.vin, not main's
+   (`.gitea/workflows/site.yml` starts the build in the `texcret-site` repository, which runs
+   `tools/release.py site` in a checkout of the tag; to deploy a tag again, run the workflow by hand with it). It
+   publishes `texcret.js` and `vendor/` of every release in `releases.txt` at `/vX.Y.Z/`, and the tag's pages at
+   the root. It stops if a tag, signature, hash or version is missing or wrong. These checks are against
+   mistakes; whoever can change this repository can change them. `texcret-site` refuses a `texcret.js` without
+   `data-texcret-rp-id`, so the first deploy is that of the first release that has it.
+5. Only once that is live, `gh workflow run static.yml`: it publishes the releases at https://aleksandr.vin/texcret/
+   too, and replaces its pages with ones that send to the new site.
+6. `uv run python tools/release.py dev <next version>`. Until then, CI refuses any change to the released files.
 
 To take a bad release down (pages that embed it stop working), or to give up one that was prepared but never
 tagged, run `uv run python tools/release.py withdraw X.Y.Z`, then `dev <next version>` if it was the last one,

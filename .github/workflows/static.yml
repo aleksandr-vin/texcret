@@ -1,6 +1,7 @@
 # The site moved to https://texcret.aleksandr.vin (.gitea/workflows/site.yml). This keeps
 # aleksandr.vin/texcret/ working: every signed release at /vX.Y.Z/ and the scripts as they were, for pages
 # that embed them, and the pages replaced by ones that send to the new site (Pages can't redirect).
+# Run it only once texcret.aleksandr.vin is live, or the old pages send to nothing.
 name: Deploy static content to Pages
 
 on:
