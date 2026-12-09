@@ -80,7 +80,7 @@ const trusted = (() => {
 let magicDone = false; // magic() can be called again, for texcrets added later
 
 window.Texcret = {
-  VERSION: "0.8.0", // set by tools/release.py
+  VERSION: "0.9.0-dev", // set by tools/release.py
   MAGIC2: new Uint8Array([0x59, 0x4b, 0x4c, 0x42, 0x32, 0x00]), // "YKLB2\0", legacy (read-only)
   MAGIC3: new Uint8Array([0x54, 0x58, 0x43, 0x33, 0x00, 0x00]), // "TXC3\0\0", see FORMAT.md
 
