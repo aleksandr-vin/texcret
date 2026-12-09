@@ -1,0 +1,27 @@
+name: Deploy the site
+
+# Builds https://texcret.aleksandr.vin from texcret-site. On a release tag only (or by hand): the pages
+# must not get ahead of the released CLI, which has to read what they write. Tag after the release.
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    name: Trigger texcret-site
+    runs-on: pumpking-main
+    container:
+      image: node:24-bookworm
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch texcret-site's CI
+        env:
+          TOKEN: ${{ secrets.SITE_DEPLOY_TOKEN }}
+          URL: ${{ github.api_url }}/repos/software-engineer-vinokurov/texcret-site/actions/workflows/ci.yml/dispatches
+        run: |
+          curl -fsS -X POST "$URL" \
+            -H "Authorization: token $TOKEN" \
+            -H "Content-Type: application/json" \
+            -d '{"ref":"main","inputs":{"texcret_ref":"main"}}'
