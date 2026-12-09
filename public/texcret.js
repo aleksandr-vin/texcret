@@ -41,7 +41,10 @@ const attr = (name, selector) => {
   return tag ? tag.dataset[name] : undefined;
 };
 
-const rpIdAttr = attr("texcretRpId", "data-texcret-rp-id");
+// Only from this script's own tag: markup that got onto the page must not widen it.
+const rpIdAttr = script && script.dataset ? script.dataset.texcretRpId : undefined;
+const strayRpId = !script && typeof document !== "undefined" && !!document.querySelector
+  && !!document.querySelector("script[data-texcret-rp-id]");
 
 // Why nothing may run on this page, or null.
 const refusal = (() => {
@@ -52,6 +55,7 @@ const refusal = (() => {
   if (origins !== undefined && !origins.split(/\s+/).includes(location.origin)) {
     return `the page is on ${location.origin}, not where it belongs`;
   }
+  if (strayRpId) return "data-texcret-rp-id is on the page, but not known to be on this script's tag";
   // <script data-texcret-rp-id="example.com"> on a page of www.example.com: its credentials are those of
   // example.com, and any page there or on another subdomain of it can use them. The browser checks the rest.
   if (rpIdAttr !== undefined && rpIdAttr !== location.hostname && !location.hostname.endsWith("." + rpIdAttr)) {

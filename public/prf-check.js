@@ -4,9 +4,11 @@ const sha = async (u8) => new Uint8Array(await crypto.subtle.digest("SHA-256", u
 const enc = (s) => new TextEncoder().encode(s);
 const hex = (u8) => Array.from(u8, (b) => b.toString(16).padStart(2, "0")).join("");
 const cat = (a, b) => { const o = new Uint8Array(a.length + b.length); o.set(a); o.set(b, a.length); return o; };
+const refused = window.Texcret ? Texcret.refused : null; // e.g. a data-texcret-rp-id that doesn't fit the host
 const rpId = window.Texcret ? Texcret.rpId : location.hostname; // the site's, as the other pages use
 const fp = async (buf) => buf ? `${hex((await sha(cat(enc("fp"), new Uint8Array(buf)))).slice(0, 4))}(${buf.byteLength}B)` : "none";
 async function run(label, names, largeBlob) {
+  if (refused) return log(`${label}: not run: ${refused}`);
   try {
     const salts = {};
     for (const [i, n] of names.entries()) salts[["first", "second"][i]] = await sha(enc("texcret/diag/" + n));
@@ -25,4 +27,4 @@ $("#b2").onclick = () => run("2", ["B", "A"]);
 $("#b3").onclick = () => run("3", ["A"]);
 $("#b4").onclick = () => run("4", ["A", "B"], true);
 $("#copy").onclick = () => navigator.clipboard.writeText($("#out").textContent);
-log(navigator.userAgent); log("rp " + rpId);
+log(navigator.userAgent); log(refused ? "won't run here: " + refused : "rp " + rpId);

@@ -696,3 +696,24 @@ test("an RP ID that isn't the host name or a domain above it is refused", async 
     assert.equal(auth.calls.length, 0, rp);
   }
 });
+
+test("data-texcret-rp-id counts only on texcret.js's own tag; elsewhere without one it refuses", async () => {
+  const other = { dataset: { texcretRpId: "example.org" } };
+  const querySelector = (q) => (q === "script[data-texcret-rp-id]" ? other : null);
+  // texcret.js knows its tag: another tag's attribute doesn't widen the RP ID
+  const mine = load(fakeAuthenticator([]), { location: { hostname: "texcret.example.org" },
+    document: { ...pageDoc(), currentScript: { dataset: {} }, querySelector } }).Texcret;
+  assert.equal(mine.refused, null);
+  assert.equal(mine.rpId, "texcret.example.org");
+  // a module or bundle can't tell which tag is its own
+  const auth = fakeAuthenticator([]);
+  const T = load(auth, { location: { hostname: "texcret.example.org" },
+    document: { ...pageDoc(), currentScript: null, querySelector } }).Texcret;
+  assert.match(T.refused, /data-texcret-rp-id/);
+  assert.equal(T.rpId, "texcret.example.org");
+  await T.authenticate();
+  assert.equal(auth.calls.length, 0);
+  const none = load(fakeAuthenticator([]), { location: { hostname: "x.org" },
+    document: { ...pageDoc(), currentScript: null, querySelector: () => null } }).Texcret;
+  assert.equal(none.refused, null);
+});
