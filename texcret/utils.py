@@ -260,6 +260,11 @@ def ask_passwords(
     return pwds
 
 
+RP_ID_OPTION = typer.Option(
+    None, "--rp-id", help="RP ID of the security key's credentials: the origin's host name (default), or a domain above it"
+)
+
+
 def prep_secrets(
     origin: str,
     password: list[str] | None,
@@ -270,6 +275,7 @@ def prep_secrets(
     security_key: bool = False,
     epochs: prf.Epochs = {prf.DEFAULT_EPOCH: None},
     kem: bool = False,
+    rp_id: str | None = None,
 ):
     pwds = ask_passwords(origin, password, allow_external_password_cache, reset_external_cache)
 
@@ -300,7 +306,7 @@ def prep_secrets(
         raise typer.Exit(11) from None
     if security_key:
         try:
-            storage_secrets += prf.read_security_key(origin, epochs, kem=kem)
+            storage_secrets += prf.read_security_key(origin, epochs, kem=kem, rp_id=rp_id)
         except prf.PrfError as e:
             typer.secho(str(e), fg="red")
             raise typer.Exit(11) from None

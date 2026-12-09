@@ -7,7 +7,7 @@ from rich import print
 from rich.progress import track
 
 from texcret import blocks, prf
-from texcret.utils import prep_secrets, has_blocks
+from texcret.utils import RP_ID_OPTION, prep_secrets, has_blocks
 from texcret.constants import TEXCRETED_BLOCK_RE
 
 
@@ -86,6 +86,7 @@ def detexcret(
     security_key: bool = typer.Option(
         False, "--security-key", help="Also use this origin's PRF credentials on the plugged-in security key"
     ),
+    rp_id: str = RP_ID_OPTION,
 ):
     """Detexcret files."""
 
@@ -115,6 +116,7 @@ def detexcret(
         allow_external_password_cache=allow_external_password_cache,
         reset_external_cache=reset_external_cache,
         security_key=security_key and (bool(epochs) or kem),
+        rp_id=rp_id,
         epochs=epochs,
         kem=kem,
     )

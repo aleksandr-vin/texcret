@@ -6,7 +6,7 @@ from rich import print
 from rich.progress import track
 
 from texcret import prf
-from texcret.utils import open_blob, prep_secrets
+from texcret.utils import RP_ID_OPTION, open_blob, prep_secrets
 
 
 def decrypt(
@@ -25,6 +25,7 @@ def decrypt(
     security_key: bool = typer.Option(
         False, "--security-key", help="Also use this origin's PRF credentials on the plugged-in security key"
     ),
+    rp_id: str = RP_ID_OPTION,
 ):
     """Decrypt files."""
     blobs = [p.read_bytes() for p in paths] if security_key else []
@@ -37,6 +38,7 @@ def decrypt(
         allow_external_password_cache=allow_external_password_cache,
         reset_external_cache=reset_external_cache,
         security_key=security_key and (bool(epochs) or kem),
+        rp_id=rp_id,
         epochs=epochs,
         kem=kem,
     )
