@@ -41,6 +41,11 @@ const attr = (name, selector) => {
   return tag ? tag.dataset[name] : undefined;
 };
 
+// Only from this script's own tag: markup that got onto the page must not widen it.
+const rpIdAttr = script && script.dataset ? script.dataset.texcretRpId : undefined;
+const strayRpId = !script && typeof document !== "undefined" && !!document.querySelector
+  && !!document.querySelector("script[data-texcret-rp-id]");
+
 // Why nothing may run on this page, or null.
 const refusal = (() => {
   if (window.isSecureContext === false) return "the page is not served securely (HTTPS)";
@@ -50,8 +55,17 @@ const refusal = (() => {
   if (origins !== undefined && !origins.split(/\s+/).includes(location.origin)) {
     return `the page is on ${location.origin}, not where it belongs`;
   }
+  if (strayRpId) return "data-texcret-rp-id is on the page, but not known to be on this script's tag";
+  // <script data-texcret-rp-id="example.com"> on a page of www.example.com: its credentials are those of
+  // example.com, and any page there or on another subdomain of it can use them. The browser checks the rest.
+  if (rpIdAttr !== undefined && rpIdAttr !== location.hostname && !location.hostname.endsWith("." + rpIdAttr)) {
+    return `the RP ID ${JSON.stringify(rpIdAttr)} is not ${location.hostname} or a domain above it`;
+  }
   return null;
 })();
+
+// The RP ID of every WebAuthn call: the host name, unless the script tag names a domain above it.
+const rpId = () => (rpIdAttr !== undefined ? rpIdAttr : location.hostname);
 
 // For pages that enforce Trusted Types: for the vendored files. It doesn't check the URLs (they depend
 // on vendorBase); script-src limits them.
@@ -278,12 +292,15 @@ window.Texcret = {
   },
 
   // Default RP/user (can be overridden via setters)
-  rp: null, // { id: location.hostname, name: "Tex(t Se)cret Amnesiac" },
+  rp: null, // { id: rpId, name: "Tex(t Se)cret Amnesiac" },
   user: null, // { id: null, name: "", displayName: "" },
 
   setRPName(name) {
-    this.rp = { id: location.hostname, name };
+    this.rp = { id: rpId(), name };
   },
+
+  // The RP ID credentials are registered and asked for with (see data-texcret-rp-id).
+  get rpId() { return rpId(); },
 
   setUser(name, displayName) {
     this.user = { id: this.randBytes(16), name, displayName };
@@ -575,7 +592,7 @@ window.Texcret = {
       const cred = await this._dialog(() => native.credentials.create({
         publicKey: {
           challenge: this.randBytes(32),
-          rp: this.rp,
+          rp: { ...this.rp, id: rpId() },
           // Always a new user ID: registering again with the same one would replace the credential,
           // and with it the key to everything encrypted so far.
           user: { ...this.user, id: this.randBytes(16) },
@@ -634,6 +651,7 @@ window.Texcret = {
         const salts = { first: salt, second: await this.twiceHashed(salt) };
         const publicKey = {
           challenge: this.randBytes(32),
+          rpId: rpId(),
           userVerification: "required",
           timeout: 60000,
           extensions: { prf: { eval: salts } },

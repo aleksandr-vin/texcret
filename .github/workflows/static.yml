@@ -1,4 +1,7 @@
-# Deploy the pages: main at the root, and every signed release at /vX.Y.Z/
+# The site moved to https://texcret.aleksandr.vin (.gitea/workflows/site.yml). This keeps
+# aleksandr.vin/texcret/ working: every signed release at /vX.Y.Z/ and the scripts as they were, for pages
+# that embed them, and the pages replaced by ones that send to the new site (Pages can't redirect).
+# Run it only once texcret.aleksandr.vin is live, or the old pages send to nothing.
 name: Deploy static content to Pages
 
 on:
@@ -35,6 +38,8 @@ jobs:
         uses: actions/configure-pages@v5
       - name: Assemble the site
         run: python3 -I tools/release.py site _site
+      - name: Send the pages to the new site
+        run: python3 -I tools/release.py redirect _site https://texcret.aleksandr.vin
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:

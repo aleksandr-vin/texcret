@@ -9,7 +9,7 @@ from rich import print
 from rich.progress import track
 
 from texcret import blocks, config, passwords, prf, recipients, v3
-from texcret.utils import prep_secrets, has_blocks
+from texcret.utils import RP_ID_OPTION, prep_secrets, has_blocks
 from texcret.constants import TEXCRET_BLOCK_RE
 
 
@@ -193,6 +193,7 @@ def texcret(
     security_key: bool = typer.Option(
         False, "--security-key", help="Also use this origin's PRF credentials on the plugged-in security key"
     ),
+    rp_id: str = RP_ID_OPTION,
     epoch: int = typer.Option(
         None, min=0, max=2**32 - 1, help=f"Current epoch: PRF keys to encrypt for (default: texcret.toml, then {prf.DEFAULT_EPOCH})"
     ),
@@ -262,6 +263,7 @@ def texcret(
             allow_external_password_cache=allow_external_password_cache,
             reset_external_cache=reset_external_cache,
             security_key=security_key,
+            rp_id=rp_id,
             epochs=epochs,
         )
     write_secrets = prf.writers(storage_secrets, epoch) + public_keys

@@ -14,7 +14,7 @@ from argon2.exceptions import HashingError
 from texcret import blocks, config, passwords, prf, recipients, v3
 from texcret.constants import MAGIC2, MAGIC3, TEXCRET_BLOCK_RE, TEXCRETED_BLOCK_RE
 from texcret.display import shown
-from texcret.utils import ask_passwords, open_blob, parse_header_v2, prep_secrets
+from texcret.utils import RP_ID_OPTION, ask_passwords, open_blob, parse_header_v2, prep_secrets
 
 
 def red(msg: str) -> None:
@@ -353,6 +353,7 @@ def rotate(
     security_key: bool = typer.Option(
         False, "--security-key", help="Also use this origin's PRF credentials on the plugged-in security key"
     ),
+    rp_id: str = RP_ID_OPTION,
     epoch: int = typer.Option(
         None, min=0, max=2**32 - 1, help=f"Current epoch (default: texcret.toml, then {prf.DEFAULT_EPOCH})"
     ),
@@ -476,6 +477,7 @@ def rotate(
             allow_external_password_cache=allow_external_password_cache,
             reset_external_cache=reset_external_cache,
             security_key=security_key and (bool(epochs) or kem),
+            rp_id=rp_id,
             epochs=epochs,
             kem=kem,
         )

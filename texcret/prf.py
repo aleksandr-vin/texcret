@@ -195,13 +195,19 @@ def read_security_key(
     epochs: Epochs,
     say: t.Callable[[str], None] = print,
     kem: bool = False,
+    rp_id: t.Optional[str] = None,
 ) -> t.List[v3.Secret]:
     """Epoch keys of this origin's PRF credentials on the plugged-in security key (PIN and touch), and
-    with `kem` their X-Wing secret keys (one more touch)."""
+    with `kem` their X-Wing secret keys (one more touch). `rp_id`: the host name, or a domain above it
+    (a page with data-texcret-rp-id)."""
     url = urlparse(origin)
-    rp_id = url.hostname
-    if not rp_id or (url.scheme != "https" and rp_id != "localhost"):
+    host = url.hostname
+    if not host or (url.scheme != "https" and host != "localhost"):
         raise PrfError(f"not an https origin: {origin!r}")
+    if rp_id is None:
+        rp_id = host
+    if rp_id != host and not host.endswith("." + rp_id):
+        raise PrfError(f"RP ID {rp_id!r} is not {host} or a domain above it")
     ask_pin = lru_cache(maxsize=1)(lambda: getpass("Security key PIN: "))  # once for all touches
     keys: t.List[v3.PrfKey] = []
     kem_keys: t.List[v3.KemKey] = []

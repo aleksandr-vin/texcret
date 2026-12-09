@@ -115,7 +115,7 @@ def test_before_the_first_release(empty, site):
 def test_prepare_fills_in_the_version_and_hash(repo):
     text = (repo / "README.md").read_text()
     assert f'integrity="{release.sha384((repo / "public/texcret.js").read_bytes())}"' in text
-    assert "https://aleksandr.vin/texcret/v1.2.3/texcret.js" in text and "texcret/vX.Y.Z/" not in text
+    assert "https://texcret.aleksandr.vin/v1.2.3/texcret.js" in text and "aleksandr.vin/vX.Y.Z/" not in text
     m = json.loads((repo / "public/manifest.json").read_text())
     assert m["version"] == "1.2.3" and "texcret.js" in m["files"]
     assert all(n == "texcret.js" or n.startswith("vendor/") for n in m["files"])
@@ -250,7 +250,7 @@ def test_withdrawing_the_last_release(repo, site):
     assert (repo / "README.md").read_text() == first  # the one before it
     assert [x.name for x in site(repo).glob("v[0-9]*")] == ["v1.2.3"]
     release.withdraw(repo, "1.2.3")
-    assert "texcret/vX.Y.Z/" in (repo / "README.md").read_text()
+    assert "https://texcret.aleksandr.vin/vX.Y.Z/" in (repo / "README.md").read_text()
     (repo / "allowed_signers").write_text("")  # the key was stolen
     release.check(repo)
     assert not list(site(repo).glob("v[0-9]*"))
@@ -365,6 +365,61 @@ def test_command_line(repo, monkeypatch, capsys):
     assert release.main(["check"]) == 1
     assert "allowed_signers" in capsys.readouterr().err
     assert release.main(["site"]) == 2
+
+
+def test_redirect_replaces_the_pages_and_keeps_everything_else(repo, site):
+    out = site(repo)
+    kept = {p: p.read_bytes() for p in out.rglob("*") if p.is_file() and not (p.parent == out and p.suffix == ".html")}
+    assert any(p.name == "texcret.js" and p.parent.name == "v1.2.3" for p in kept)
+    release.redirect(out, "https://texcret.example.org/")
+    assert {p: p.read_bytes() for p in kept} == kept
+    assert (out / "redirect.js").read_text() == release.REDIRECT_JS
+    assert "location.search + location.hash" in release.REDIRECT_JS
+    pages = sorted(p.name for p in out.glob("*.html"))
+    assert pages == sorted(p.name for p in PAGES)
+    for name in pages:
+        text = (out / name).read_text()
+        assert '<meta name="robots" content="noindex">' in text
+        assert re.findall(r"<[^>]*\s(?:on\w+|style)\s*=", text) == [] and "<style" not in text
+        if name == "bridge.html":
+            continue
+        to = "https://texcret.example.org/" + ("" if name == "index.html" else name)
+        policy = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)">', text)[1]
+        assert "default-src 'none'" in policy and "script-src 'self';" in policy
+        assert text.index("Content-Security-Policy") < text.index("<script")
+        assert re.findall(r"<script[^>]*>", text) == [f'<script src="redirect.js" data-to="{to}">']
+        assert f'<meta http-equiv="refresh" content="0; url={to}">' in text and f'<a href="{to}">' in text
+    with pytest.raises(ValueError, match="already"):
+        release.redirect(out, "https://texcret.example.org")
+
+
+@pytest.mark.parametrize("target,command", [
+    ("https://texcret.example.org/", "texcret load-secrets --origin https://texcret.example.org</pre>"),
+    ("https://example.org/new", "texcret load-secrets --origin https://example.org --bridge-base-path /new</pre>"),
+])
+def test_redirect_leaves_the_bridge_where_the_cli_sent_it(repo, site, target, command):
+    """The CLI takes secrets only from its --origin: on the new site the old command would load keys for nothing."""
+    out = site(repo)
+    release.redirect(out, target)
+    text = (out / "bridge.html").read_text()
+    policy = re.search(r'<meta http-equiv="Content-Security-Policy" content="([^"]*)">', text)[1]
+    assert "default-src 'none'" in policy and "script-src" not in policy
+    assert "<script" not in text and "refresh" not in text
+    assert command in text and f'<a href="{target.rstrip("/")}/">' in text
+
+
+@pytest.mark.parametrize("target", ["http://texcret.example.org", "https://x.org/a b", 'https://x.org/"', "https://x.org/?q", "texcret.example.org"])
+def test_redirect_refuses_odd_targets(repo, site, target):
+    out = site(repo)
+    with pytest.raises(ValueError, match="not an https URL"):
+        release.redirect(out, target)
+    assert not (out / "redirect.js").exists()
+
+
+def test_redirect_command_line(repo, site):
+    out = site(repo)
+    assert release.main(["redirect", str(out), "https://texcret.example.org"]) == 0
+    assert release.main(["redirect", str(out)]) == 2
 
 
 @pytest.mark.parametrize("page", PAGES, ids=lambda p: p.name)

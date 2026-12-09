@@ -229,7 +229,7 @@ class SoftKey(CtapDevice):
     def __init__(self, creds, pin_error=None, fail=None):
         self.creds, self.pin_error, self.fail = creds, pin_error, fail
         self.sk, self.token = ec.generate_private_key(ec.SECP256R1()), os.urandom(32)
-        self.pins, self.touches, self.pending, self.closed = 0, 0, [], False
+        self.pins, self.touches, self.pending, self.closed, self.rp_ids = 0, 0, [], False, []
 
     @classmethod
     def list_devices(cls):
@@ -271,6 +271,7 @@ class SoftKey(CtapDevice):
                 raise CtapError(self.pin_error)
             return {2: PinProtocolV2().encrypt(self.shared(d[3]), self.token)}
         if cmd == 2:  # getAssertion
+            self.rp_ids.append(d[1])
             if self.fail:
                 raise self.fail
             allow = [c["id"] for c in d.get(3, [])]
@@ -382,6 +383,42 @@ def test_device_count_and_origin(monkeypatch):
         prf.read_security_key("https://x.org", {1: None})
     with pytest.raises(prf.PrfError, match="not an https origin"):
         prf.read_security_key("x.org", {1: None})
+
+
+def test_rp_id_can_be_a_domain_above_the_origin(monkeypatch):
+    """Keys enrolled on aleksandr.vin, used from texcret.aleksandr.vin (#22)."""
+    dev = SoftKey({CRED_A: b"A" * 32})
+    monkeypatch.setattr(prf, "_devices", lambda: [dev])
+    monkeypatch.setattr(prf, "getpass", lambda *a: "1234")
+    keys = prf.read_security_key("https://texcret.example.org", {1: None}, say=lambda m: None, rp_id="example.org")
+    assert kek(b"A" * 32, 1) in [k.key for k in keys]
+    assert dev.rp_ids == ["example.org"]
+    keys, _ = read(monkeypatch, SoftKey({CRED_A: b"A" * 32}), [1], origin="https://texcret.example.org")
+    assert kek(b"A" * 32, 1) in [k.key for k in keys]  # the same key: it doesn't depend on the origin
+
+
+@pytest.mark.parametrize("rp_id", ["other.org", "xample.org", "www.texcret.example.org", "texcret.example.org.evil", ""])
+def test_rp_id_that_is_not_the_host_or_above_it_is_refused(monkeypatch, rp_id):
+    monkeypatch.setattr(prf, "_devices", lambda: pytest.fail("looked for a key"))
+    with pytest.raises(prf.PrfError, match="is not texcret.example.org or a domain above it"):
+        prf.read_security_key("https://texcret.example.org", {1: None}, rp_id=rp_id)
+
+
+def test_cli_passes_rp_id_on(tmp_path, monkeypatch):
+    asked, keys = [], {}
+
+    def fake(origin, epochs, **kw):
+        asked.append((origin, kw.get("rp_id")))
+        return [keys.setdefault(e, key(e)) for e in epochs]
+
+    monkeypatch.setattr(prf, "read_security_key", fake)
+    f = tmp_path / "a.md"
+    f.write_text("{% texcret %}secret{% endtexcret %}")
+    common = ["--security-key", "--origin", "https://texcret.example.org"]
+    assert runner.invoke(app, ["texcret", str(f), "--in-file", *common, "--rp-id", "example.org"]).exit_code == 0
+    assert runner.invoke(app, ["public-key", *common[1:], "--rp-id", "example.org"]).exit_code == 0
+    assert runner.invoke(app, ["detexcret", str(f), "--in-file", *common]).exit_code == 0
+    assert asked == [("https://texcret.example.org", "example.org")] * 2 + [("https://texcret.example.org", None)]
 
 
 def test_prf_check_tool_tells_a_browser_that_hashes_twice(monkeypatch):

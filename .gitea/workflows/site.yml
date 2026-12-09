@@ -1,0 +1,39 @@
+name: Deploy the site
+
+# Builds https://texcret.aleksandr.vin from texcret-site, with the pages of a release tag: the pages must
+# not get ahead of the released CLI, which has to read what they write. So it runs when a release is
+# tagged, or by hand for a tag that exists.
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+    inputs:
+      texcret_ref:
+        description: Release tag to deploy (X.Y.Z)
+        required: true
+
+jobs:
+  deploy:
+    name: Trigger texcret-site
+    runs-on: pumpking-main
+    container:
+      image: node:24-bookworm
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch texcret-site's CI
+        env:
+          TOKEN: ${{ secrets.SITE_DEPLOY_TOKEN }}
+          # Job containers can't reach Forgejo's public URL (IP allowlist); forgejo-ci is its internal name.
+          URL: http://forgejo-ci:3000/api/v1/repos/software-engineer-vinokurov/texcret-site/actions/workflows/ci.yml/dispatches
+          REF: ${{ github.event_name == 'workflow_dispatch' && inputs.texcret_ref || github.ref_name }}
+        shell: bash
+        run: |
+          if ! [[ "$REF" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "not a release tag: $REF" >&2
+            exit 1
+          fi
+          curl -fsS -X POST "$URL" \
+            -H "Authorization: token $TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"ref\":\"main\",\"inputs\":{\"texcret_ref\":\"$REF\"}}"

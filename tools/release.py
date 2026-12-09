@@ -6,6 +6,8 @@
     uv run python tools/release.py dev X.Y.Z      open the next version: the released files may change again
     uv run python tools/release.py withdraw X.Y.Z take a release off the site, and out of the README
     uv run python tools/release.py site NEW_DIR   assemble the site: public/ and, at vX.Y.Z/, every release
+    uv run python tools/release.py redirect DIR URL
+                                                  in an assembled site, pages that send to the same page at URL
 
 A release is texcret.js and vendor/. Its manifest lists their SHA-384 and is signed by hand with an SSH
 key (ssh-keygen -Y).
@@ -15,6 +17,7 @@ can't change or vanish unnoticed. allowed_signers has the current and former key
 
 import base64
 import hashlib
+import html
 import io
 import json
 import re
@@ -25,14 +28,15 @@ import tarfile
 import tempfile
 import tomllib
 from pathlib import Path
+from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST, SIGNATURE, LIST = "manifest.json", "manifest.json.sig", "releases.txt"
 SIGNERS, SIGNER = "allowed_signers", "texcret-release"  # SIGNER: the principal, and the namespace
 VERSION_RE = re.compile(r'^(  VERSION: ")([^"]*)(")', re.M)
 RELEASE_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
-URL_RE = re.compile(r"(https://aleksandr\.vin/texcret/v)(X\.Y\.Z|[0-9]+\.[0-9]+\.[0-9]+)(/)")
-SRI_RE = re.compile(r'(src="https://aleksandr\.vin/texcret/v[^"]*/texcret\.js"\s+integrity=")(sha384-[^"]*)(")')
+URL_RE = re.compile(r"(https://texcret\.aleksandr\.vin/v)(X\.Y\.Z|[0-9]+\.[0-9]+\.[0-9]+)(/)")
+SRI_RE = re.compile(r'(src="https://texcret\.aleksandr\.vin/v[^"]*/texcret\.js"\s+integrity=")(sha384-[^"]*)(")')
 
 
 def sha384(data: bytes) -> str:
@@ -247,6 +251,58 @@ def site(root: Path, out: Path) -> None:
             print(f"{version} is at v{version}/")
 
 
+TARGET_RE = re.compile(r"https://[a-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~/-]*)?")
+STUB = """<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+<meta name="robots" content="noindex">
+<title>Moved</title>
+<script src="redirect.js" data-to="{to}"></script>
+<meta http-equiv="refresh" content="0; url={to}">
+<p>This page has moved to <a href="{to}">{to}</a>.</p>
+"""
+# The query and fragment go along: the pages read the user's name and email there.
+REDIRECT_JS = "location.replace(document.currentScript.dataset.to + location.search + location.hash);\n"
+# The bridge doesn't go along: the CLI takes secrets only from the origin it was given, so on the new site
+# the user would load their keys, and then the CLI would refuse them.
+BRIDGE_STUB = """<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="robots" content="noindex">
+<title>Moved</title>
+<p>This site has moved to <a href="{site}">{site}</a>. Nothing was sent to the CLI.</p>
+<p>Stop the command (Ctrl-C) and run it again like this, without the old <code>--bridge-base-path</code>, and
+with your other options (such as <code>--cert</code>, <code>--key</code> and <code>--epoch</code>):</p>
+<pre>{command}</pre>
+<p>It stores the secrets for that origin; see the README, "Moving from aleksandr.vin/texcret".</p>
+"""
+
+
+def redirect(out: Path, target: str) -> None:
+    """Replace the pages at the root of an assembled site with ones that send to the same page at target
+    (GitHub Pages can't redirect), and the bridge with one that says how to call the CLI now. Scripts, styles, vendor/ and vX.Y.Z/ stay: other pages embed them, and
+    their integrity can't be checked through a redirect."""
+    if not TARGET_RE.fullmatch(target):
+        raise ValueError(f"{target!r} is not an https URL")
+    if (out / "redirect.js").exists():
+        raise ValueError("redirect.js is in the site already")
+    pages = sorted(out.glob("*.html"))
+    if not pages:
+        raise ValueError(f"no pages in {out}")
+    url = urlparse(target)
+    command = f"texcret load-secrets --origin https://{url.netloc}"
+    if url.path.strip("/"):
+        command += " --bridge-base-path /" + url.path.strip("/")
+    for page in pages:
+        to = target.rstrip("/") + "/" + ("" if page.name == "index.html" else page.name)
+        if page.name == "bridge.html":
+            text = BRIDGE_STUB.format(site=html.escape(target.rstrip("/") + "/"), command=html.escape(command))
+        else:
+            text = STUB.format(to=html.escape(to))
+        page.write_text(text, encoding="utf-8")
+    (out / "redirect.js").write_text(REDIRECT_JS, encoding="utf-8")
+
+
 def main(args) -> int:
     try:
         if args == ["prepare"]:
@@ -262,6 +318,8 @@ def main(args) -> int:
             withdraw(ROOT, args[1])
         elif len(args) == 2 and args[0] == "site":
             site(ROOT, Path(args[1]))
+        elif len(args) == 3 and args[0] == "redirect":
+            redirect(Path(args[1]), args[2])
         else:
             print(__doc__)
             return 2

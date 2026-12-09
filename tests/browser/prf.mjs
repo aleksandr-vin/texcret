@@ -304,7 +304,7 @@ try {
     res.setHeader("content-type", "text/html; charset=utf-8");
     if (req.url === "/frame") return res.end(`<!doctype html><iframe src="/"></iframe>`);
     if (req.url !== "/") { res.statusCode = 404; return res.end(); }
-    const head = snippet.replace(/https:\/\/aleksandr\.vin\/texcret\/v[^/]*\//g, `${base}/texcret/v1.2.3/`)
+    const head = snippet.replace(/https:\/\/texcret\.aleksandr\.vin\/v[^/]*\//g, `${base}/texcret/v1.2.3/`)
       .replace(/sha384-[^"]*/, embedSri).replace("https://your.site", origin);
     res.end(`<!doctype html><html><head><meta charset="utf-8">${head}</head><body><p id="t">${enc.one}</p></body></html>`);
   });
