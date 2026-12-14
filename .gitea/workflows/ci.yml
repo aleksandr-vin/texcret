@@ -19,7 +19,7 @@ concurrency:
 jobs:
   tests:
     name: Python + JS tests
-    runs-on: ${{ github.ref == 'refs/heads/main' && 'pumpking-main' || 'pumpking-pr' }}
+    runs-on: ${{ github.ref == 'refs/heads/main' && 'pumpking-main' || startsWith(github.head_ref || github.ref_name, 'renovate/') && 'pumpking-bulk' || 'pumpking-pr' }}
     container:
       image: node:24-bookworm
     timeout-minutes: 10
