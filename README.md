@@ -559,9 +559,7 @@ For each release:
    the root. It stops if a tag, signature, hash or version is missing or wrong. These checks are against
    mistakes; whoever can change this repository can change them. `texcret-site` refuses a `texcret.js` without
    `data-texcret-rp-id`, so the first deploy is that of the first release that has it.
-5. Only once that is live, `gh workflow run static.yml`: it publishes the releases at https://aleksandr.vin/texcret/
-   too, and replaces its pages with ones that send to the new site.
-6. `uv run python tools/release.py dev <next version>`. Until then, CI refuses any change to the released files.
+5. `uv run python tools/release.py dev <next version>`. Until then, CI refuses any change to the released files.
 
 To take a bad release down (pages that embed it stop working), or to give up one that was prepared but never
 tagged, run `uv run python tools/release.py withdraw X.Y.Z`, then `dev <next version>` if it was the last one,
