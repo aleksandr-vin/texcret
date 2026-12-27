@@ -13,8 +13,7 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Lives in .gitea/ (not .github/) on purpose: GitHub is a push mirror of this repo
-# and only runs the Pages deploy. Both suites check tests/vectors/*.json, so JS and
+# GitHub is only a push mirror of this repo and runs nothing. Both suites check tests/vectors/*.json, so JS and
 # Python stay byte-compatible.
 jobs:
   tests:
